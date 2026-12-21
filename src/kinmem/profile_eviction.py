@@ -12,6 +12,7 @@ import re
 from collections import defaultdict
 
 from .contracts import SERVICE, WRITER, ModelCall
+from .text import parse_write_reply
 
 
 TOPIC_BYTES = 8_000
@@ -43,7 +44,7 @@ async def lookup_topics(gateway, user_id, question, index):
         ),
         purpose="memory_archive_lookup", temperature=0, max_tokens=500, user_id=user_id,
     ))
-    return json.loads(call.content)["archive_topic_ids"], call.llm_call_id
+    return parse_write_reply(call.content)["archive_topic_ids"], call.llm_call_id
 
 
 def _movable(proposal, original, history_min_events):

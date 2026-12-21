@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,7 +11,7 @@ from kinmem import ModelCall, ModelReply, QueryMemoryStores
 
 def create_profile(path: Path, first_message: dict) -> None:
     """Seed a private profile from a user-confirmed introduction. Never overwrite one."""
-    if first_message["role"] != "user":
+    if first_message["role"] != "user" or first_message.get("memory_context_only"):
         raise ValueError("An introduction must come from the user")
     profile = {
         "core_ids": ["intro"],
@@ -24,7 +25,8 @@ def create_profile(path: Path, first_message: dict) -> None:
     }
     # The host owns the path. Create a dedicated, private folder for each user.
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as file:
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
         json.dump(profile, file, ensure_ascii=False)
 
 

@@ -139,6 +139,7 @@ def keyword_rows(messages: dict, records: dict, tracks: dict, core_ids: list[str
 # --- handles ---------------------------------------------------------------------------------
 
 _CONSONANTS, _VOWELS = "bdfgklmnprstvz", "aeiou"
+# Exclude real words, including offensive terms, from generated row handles.
 _WORDS = frozenset((Path(__file__).with_name("profile_handle_words.txt")).read_text(encoding="utf-8").split())
 # Also avoid handles that collide with Latin transliterations of Cyrillic text.
 # U+0430 through U+044F are contiguous. U+0451 sits outside that range.

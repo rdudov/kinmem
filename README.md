@@ -11,7 +11,7 @@ assistant also needs to know what happened in May. Kinmem keeps dated facts and 
 alongside a searchable conversation log, so your assistant can recover the plan, the
 cancellation and the messages behind both.
 
-**Python 3.11+ · Linux and macOS · MIT · Alpha · No runtime dependencies**
+**Python 3.11+ · POSIX (tested on Linux) · MIT · Alpha · No runtime dependencies**
 
 You bring a chat log, search and an async model gateway. Kinmem compresses older turns,
 maintains one profile per user, and returns a bounded block of context with source references.
@@ -50,12 +50,15 @@ stores = QueryMemoryStores(
     settings=MemorySettings(raw_history_reader=True),
 )
 
-async def recall(user_id, question, search_hits):
+async def recall(user_id, question, search_hits, report_fallback):
     profile = stores.for_user(user_id)
     if profile is None:
         return ""
     # Only supply messages the authenticated user is authorized to read.
     result = await profile.synthesize(question, user_id, raw_fragments=search_hits)
+    if result.path == "raw" or result.fallback_reason:
+        report_fallback(result.path, result.fallback_reason)
+    # A failed selector may still return corrections. Search hits are never attached automatically.
     return result.context
 ```
 
@@ -67,9 +70,9 @@ initialization, background writes, failure handling and the host's privacy respo
 
 ![Comparison of nine approaches. Only the full transcript scored higher than profiles with search.](docs/benchmark.svg)
 
-On one synthetic year of conversation the original system scored **83.75%** of available
+On one synthetic year of Russian-language conversation the original system scored **83.75%** of available
 points. Reading the entire history scored **89.38%**. The answer model received **6,375**
-input tokens on average instead of **120,478**. The two approaches tied on 63 of 80 questions.
+input tokens on average instead of **120,478**. The primary judge (GLM-5.4) gave equal scores on 63 of 80 questions.
 This small sample cannot establish equal performance.
 
 The comparison measures the system before extraction into this English package. Recall

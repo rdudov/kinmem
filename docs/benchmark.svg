@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="920" height="620" viewBox="0 0 920 620" role="img" aria-labelledby="title description">
   <title id="title">Memory quality and input size across nine approaches</title>
-  <desc id="description">On 80 probes in one synthetic conversation, full history scored 89.4 percent with 120,478 input tokens. The original profile and search system scored 83.8 percent with 6,375 input tokens at the answer model. Retrieval and writing are measured separately.</desc>
+  <desc id="description">On 80 probes in one synthetic Russian-language conversation, full history scored 89.4 percent with 120,478 input tokens. The original profile and search system scored 83.8 percent with 6,375 input tokens at the answer model. Retrieval and writing are measured separately.</desc>
   <rect width="920" height="620" fill="#fafbf9" rx="18"/>
   <g font-family="Lato, Arial, sans-serif" fill="#122d35">
     <text x="32" y="46" font-weight="700" font-size="29">How much of a year fits in a reply?</text>
-    <text x="32" y="78" fill="#455e63" font-size="18">One synthetic conversation  ·  1,396 messages  ·  80 probes  ·  Measured in the original app</text>
+    <text x="32" y="78" fill="#455e63" font-size="18">Synthetic chat in Russian  ·  1,396 messages  ·  80 probes  ·  Original application</text>
     <g font-size="16" font-weight="700" fill="#455e63">
       <text x="32" y="124">Context supplied</text>
-      <text x="302" y="124">Mean score (% of maximum)</text>
+      <text x="302" y="124">GLM-5.4 score (% of maximum)</text>
       <text x="888" y="124" text-anchor="end">Answer input tokens</text>
     </g>
     <path d="M32 137H888" stroke="#bccbc9"/>

@@ -1,6 +1,29 @@
 """Text hygiene shared by the writer, L1 compression and the host."""
 
+import json
 import re
+
+
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("ambiguous JSON fields")
+    return result
+
+
+def parse_write_reply(text: str) -> dict:
+    """Require one complete JSON object, optionally wrapped in a single code fence."""
+    text = (text or "").strip()
+    if text.startswith("```"):
+        fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", text, re.S | re.I)
+        if not fence:
+            raise ValueError("invalid JSON fence")
+        result = json.loads(fence[1], object_pairs_hook=_unique_fields)
+    else:
+        result = json.loads(text)
+    if not isinstance(result, dict):
+        raise ValueError("expected a JSON object")
+    return result
 
 
 MEMORY_START = "--- BEGIN MEMORY MATERIAL ---"

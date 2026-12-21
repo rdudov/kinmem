@@ -24,11 +24,19 @@ on `update_from_compression`. The flags select model classes and prompt formats.
 The gateway controls the actual provider.
 
 By default the short search note uses `SERVICE`. Without the writer option,
-L1 uses `L1_LEGACY` (a plain text summarizer, try your existing low-cost model)
-and profile edits use `SERVICE` with a JSON schema. Archive ordering and titles
+L1 uses `L1_LEGACY` (a plain text summarizer, try `gemini-3.1-flash-lite`)
+and profile edits use `SERVICE` with a JSON schema. Try `gemini-3.1-flash-lite`
+for those edits as well. These defaults are evaluation candidates. Archive ordering and titles
 still use `WRITER`. Optional row selection applies to the dedicated writer.
 The default `raw_history_input_tokens` is 100,000, estimated from UTF-8 bytes.
 Leave room for the question, system prompt and output in your model's actual window.
+
+The gateway can inspect `call.purpose` to distinguish `memory_archive_lookup`
+(`SERVICE` before a write) from `memory_profile_select` (optional `WRITER`
+row selection). Archive lookup and profile edits accept a complete JSON object
+either bare or inside a single Markdown code fence with an optional `json` tag.
+A blank or invalid archive reply defers the update. A successful lookup can
+explicitly return `{"archive_topic_ids":[]}` when no archive data is needed.
 
 ## Evaluate before switching models
 

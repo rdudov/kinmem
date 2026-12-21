@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .contracts import (READER, SERVICE, STRONG, WRITER, MemorySettings, ModelCall, ModelGateway, Today,
                         EventSink, no_events)
-from .text import MEMORY_START, MEMORY_END
+from .text import MEMORY_START, MEMORY_END, parse_write_reply
 from .provenance import compact_spans, db_source_ids, memory_diagnostics, source_span
 from .profile_eviction import TOPIC_BYTES, TOPICS_PER_LOOKUP, lookup_topics, plan_eviction, topic_id
 from .profile_rows import (EVENTS_SHOWN, SELECTION_PROMPT, ProfileHandles, base_rows, keyword_rows,
@@ -58,6 +58,11 @@ def _store_files(profile: Path) -> tuple[Path, ...]:
         profile.with_name(f"{profile.name}.update.lock"),
         profile.with_name(f"{profile.name}.compaction.lock"),
     )
+
+
+def _open_lock(path: Path):
+    """Keep new locks private without changing permissions on existing files."""
+    return open(path, "a", opener=lambda name, flags: os.open(name, flags, 0o600))
 
 
 def _file_keys(path: Path):
@@ -250,15 +255,14 @@ The joke stands on its own."""
     RAW_FALLBACK_LIMIT = 6
     MAX_RAW_HISTORY_CONTEXT_CHARS = 2_000
     FULL_RAW_MATCHES = 20
-    # Old history events are merged into dated period summaries once tracks and
-    # curated records reach 90% of their allowance, down to about 70%.
-    # The newest events stay verbatim.
+    # Move eligible blocks to the archive before story compaction is due.
     PROFILE_EVICTION_TRIGGER = 0.8
     # Writer token limits include reasoning and the final response.
     PROFILE_SELECTION_MAX_TOKENS = 12_000
     PROFILE_SELECTION_TIMEOUT = 60
     PROFILE_WRITER_MAX_TOKENS = 12_000
     PROFILE_WRITER_TIMEOUT = 120
+    # Summarize older events at 90% of the budget and keep recent events verbatim.
     HISTORY_COMPACTION_TRIGGER = 0.9
     HISTORY_COMPACTION_TARGET = 0.7
     HISTORY_COMPACTION_MIN_EVENTS = 16
@@ -408,7 +412,7 @@ Good summary
     @contextmanager
     def _locked_store(self):
         """Hold the store's lock file and the latest records for one read-modify-write."""
-        with self._lock_path.open("a") as lock:
+        with _open_lock(self._lock_path) as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self._reload_if_changed()
             yield
@@ -446,7 +450,7 @@ Good summary
         """Process the oldest committed L1 batch off the answer path."""
         self._check_owner(user_id)
         self._check_writable()
-        with self._update_lock_path.open("a") as lock:
+        with _open_lock(self._update_lock_path) as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -500,13 +504,17 @@ Good summary
                     reason = "profile capacity"
                 database.defer_query_memory_batch(user_id, token, count_failure=False)
                 logger.warning("Query-memory batch %s deferred: %s", batch["id"], reason)
+                try:
+                    self._events("memory.profile", "deferred", reason=reason, batch_id=batch["id"],
+                                 limit_bytes=self.MAX_ACTIVE_STORE_BYTES)
+                except Exception:
+                    logger.exception("Could not report profile deferral")
             except Exception as exc:
                 # Even if the file was replaced just before a directory sync
                 # failed, its marker keeps the next attempt on the ACK path.
                 database.defer_query_memory_batch(user_id, token, count_failure=not published)
-                logger.warning("Query-memory batch %s %s: %s", batch["id"],
-                               "rejected" if not published and batch["failures"] >= 2 else "deferred",
-                               type(exc).__name__)
+                logger.warning("Query-memory batch %s deferral requested (count_failure=%s): %s",
+                               batch["id"], not published, type(exc).__name__)
             if self._history_compaction_due():
                 await self.compact_histories()
 
@@ -544,7 +552,7 @@ Good summary
         self._reload_if_changed()
         if snapshot != self._loaded_signature:
             raise ValueError("profile changed during the model call")
-        response = json.loads(call.content or "")
+        response = parse_write_reply(call.content)
         if handles is not None:
             response, repaired = handles.translate(response, back)
             if repaired:
@@ -653,21 +661,6 @@ Good summary
             raise
 
     @staticmethod
-    def _event_is_grounded(event_text: str, observation_text: str) -> bool:
-        if event_text in observation_text:
-            return True
-        excerpts = [part.strip() for part in re.split(r"(?:\.{3}|…)", event_text) if part.strip()]
-        if not 1 < len(excerpts) <= 3 or any(len(part) < 8 for part in excerpts):
-            return False
-        position = 0
-        for excerpt in excerpts:
-            found = observation_text.find(excerpt, position)
-            if found < 0:
-                return False
-            position = found + len(excerpt)
-        return True
-
-    @staticmethod
     def _payload_bytes(payload: dict) -> int:
         return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode())
 
@@ -703,7 +696,7 @@ Good summary
             "archived_events": 0, "llm_call_ids": [],
         }
         self._check_writable()
-        with self._compaction_lock_path.open("a") as lock:
+        with _open_lock(self._compaction_lock_path) as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -1064,6 +1057,8 @@ Good summary
             "source": source,
             "content": content,
         }
+        if fragment.get("memory_context_only"):
+            row["context_only"] = True
         if match_rank is not None:
             row["match_rank"] = match_rank
         return row
@@ -1081,7 +1076,7 @@ Good summary
         max_payload_bytes = self.raw_history_input_tokens * 3
 
         def serialize(candidates: list[dict]) -> str:
-            ordered = sorted(candidates, key=lambda row: (row["date"], row["id"]))
+            ordered = sorted(candidates, key=lambda row: (row["date"], int(row["id"][3:])))
             return json.dumps(
                 {"question": bounded_question, "conversation_history": ordered},
                 ensure_ascii=False,
@@ -1114,11 +1109,17 @@ Good summary
         empty_payload_bytes = len(serialize([]).encode("utf-8"))
         selected_rows_bytes = 0
 
+        # A recent row can win deduplication even when only the search hit carries the flag.
+        context_ids = {f"db:{row['id']}" for rows in (recent_fragments, matching_fragments)
+                       for row in rows if row.get("memory_context_only")}
+
         def admit(fragment: dict, source: str, match_rank: int | None = None) -> None:
             nonlocal selected_rows_bytes
             candidate = self._history_fragment(fragment, source, match_rank)
             if not candidate["content"] or candidate["id"] in selected_ids:
                 return
+            if candidate["id"] in context_ids:
+                candidate["context_only"] = True
             candidate_bytes = encoded_row(candidate)
             separator_bytes = 1 if selected else 0
             if empty_payload_bytes + selected_rows_bytes + separator_bytes + len(candidate_bytes) <= max_payload_bytes:

@@ -15,20 +15,22 @@ this benchmark. The dataset and individual outputs are not distributed here.
 
 The answer model was `gemini-4-neon`. Two model judges gave each response 0, 0.5
 or 1 point. Columns show mean points as a percentage of the maximum, rounded to two
-decimals. The primary judge was `glm-5.4`, the second `deepseek-v4-pro`. The last
-column counts the entire answer request from API usage, averaged over all probes.
+decimals. The primary judge was `glm-5.4`, the second `deepseek-v4-pro`. Input token counts come from successful API calls, including cache hits.
+Answer and recall are averages per probe. Writing is averaged over user turns.
+Zero indicates no recorded model input for that stage. These counts exclude
+other work such as index construction.
 
-| Approach | Primary | Second | Answer input tokens |
-| --- | ---: | ---: | ---: |
-| Question alone | 33.75% | 31.25% | 584 |
-| Last 30 messages | 41.88% | 50.63% | 3,626 |
-| Rolling summary | 50.63% | 50.00% | 5,285 |
-| Extracted facts with embeddings | 52.50% | 58.75% | 5,520 |
-| Keyword search | 58.13% | 58.75% | 5,727 |
-| Vector retrieval over messages | 58.13% | 61.88% | 6,399 |
-| SQLite full-text search | 63.75% | 64.38% | 6,225 |
-| **Profile, stories and conversation search** | **83.75%** | **81.25%** | **6,375** |
-| Entire history through the checkpoint | 89.38% | 85.00% | 120,478 |
+| Approach | Primary | Second | Answer | Recall | Writing |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Question alone | 33.75% | 31.25% | 584 | 0 | 0 |
+| Last 30 messages | 41.88% | 50.63% | 3,626 | 0 | 0 |
+| Rolling summary | 50.63% | 50.00% | 5,285 | 0 | 893 |
+| Extracted facts with embeddings | 52.50% | 58.75% | 5,520 | 0 | 3,474 |
+| Keyword search | 58.13% | 58.75% | 5,727 | 914 | 1,799 |
+| Vector retrieval over messages | 58.13% | 61.88% | 6,399 | 0 | 893 |
+| SQLite full-text search | 63.75% | 64.38% | 6,225 | 914 | 1,799 |
+| **Profile, stories and conversation search** | **83.75%** | **81.25%** | **6,375** | **48,807** | **9,313** |
+| Entire history through the checkpoint | 89.38% | 85.00% | 120,478 | 0 | 0 |
 
 Only the full transcript scored higher on average with both judges. For the primary
 judge, the profile system beat full history on 5 questions, lost on 12 and tied on
@@ -51,6 +53,8 @@ and this trajectory. No third-party product was evaluated as a whole.
   different things.
 - **Recall.** Search and selection took another 48,807 input tokens per probe.
   Together with the answer request this amounts to about 55,182 tokens per probe.
+  Full-text search used about 7,140 tokens for the same two stages, computed
+  before rounding. The profile approach used about 7.7 times as many.
   Recall latency for the 16 probes without cache hits was 23.77 seconds at the
   median and 35.00 seconds at the 95th percentile on this setup.
 - **Background writes.** Ingestion averaged 9,313 input tokens per user turn. This

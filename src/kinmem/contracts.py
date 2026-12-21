@@ -67,10 +67,17 @@ class BatchQueue(Protocol):
     """Queue of committed L1 batches waiting for the profile writer."""
 
     def next_query_memory_batch(self, user_id: str, *, published_token: str | None = None):
-        """-> (batch, {"new": rows, "previous": rows}) for the oldest ready batch, or None."""
+        """Return (batch, {"new": rows, "previous": rows}) for the FIFO head only.
+
+        Return None while it is deferred. A matching published_token permits
+        acknowledgment of an already published head without replaying its edits.
+        """
 
     def defer_query_memory_batch(self, user_id: str, token: str, *, count_failure: bool = True) -> None:
-        """Retry the batch later; count_failure counts towards rejection."""
+        """Request a deferral. The host owns retries and any terminal policy.
+
+        Count a failure only when count_failure is true.
+        """
 
     def finish_query_memory_batch(self, user_id: str, batch, rows, publish: Callable[[], None], *,
                                   published_token: str | None = None) -> None:
@@ -90,7 +97,10 @@ class ConversationLog(BatchQueue, Protocol):
 
     def save_l1_batch(self, user_id: str, content: str, new_messages: list[dict], latest, extend: bool, *,
                       update_memory: bool, previous_originals: list[dict]) -> Optional[int]:
-        """Store the summary, mark its originals and, if update_memory, queue a writer batch."""
+        """Atomically store the summary, mark its originals and queue any requested update.
+
+        Roll back if another worker has already aggregated any new message.
+        """
 
 
 class ContextSource(Protocol):

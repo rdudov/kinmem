@@ -165,13 +165,34 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
     synth = Small(str(path), gateway, events=lambda *a, **f: events.append((a, f)))
     messages = {"new_messages": [{"id": "db:100", "date": "2026-07-01", "role": "user", "evidence": True,
                                   "reply_to": None, "text": "I live in Leeds."}], "previous_messages": []}
-    _, payload, entries = await synth._prepare_profile_update("u", "tok", messages, {"db:100": "2026-07-01"}, True)
+    proposal, payload, entries = await synth._prepare_profile_update("u", "tok", messages, {"db:100": "2026-07-01"}, True)
     assert entries and payload["archive_topics"]
     assert all(t["title"].endswith("from the model") for t in payload["archive_topics"])
     (stage, fields), = [(a, f) for a, f in events if a[0] == "memory.eviction"]
     assert stage == ("memory.eviction", "planned")
     assert fields["eviction_order"] == fields["eviction_titles"] == "model"
     assert fields["eviction_titled_by_code"] == 0 and fields["eviction_planned"] >= len(entries)
+
+    # Persist the selected topic, then recover a specific card through a fresh reader.
+    with synth._locked_store():
+        synth._write_profile_update(proposal, payload, entries)
+    key = payload["archive_topics"][0]["id"]
+    card = entries[key]["records"][0]
+    assert card["id"] not in {row["id"] for row in json.loads(path.read_bytes())["records"]}
+
+    class Reader:
+        async def complete(self, call):
+            if call.purpose == "memory_query_select":
+                return ModelReply(json.dumps({"archive_topic_ids": [key], "record_ids": [], "histories": []}))
+            assert call.purpose == "memory_archive_select"
+            assert card in json.loads(call.prompt)["records"]
+            return ModelReply(json.dumps({"record_ids": [card["id"]], "histories": []}))
+
+    result = await Small(str(path), Reader()).synthesize("Earlier episode?", "u")
+    assert result.path == "synthesized" and result.fallback_reason is None
+    assert card["field"] in result.context
+    assert any(span["source_ids"] == [int(card["source_ids"][0][3:])]
+               and card["field"] in result.context[span["start"]:span["end"]] for span in result.provenance)
 
 
 def test_blocks_use_source_ids_and_whole_structured_labels():

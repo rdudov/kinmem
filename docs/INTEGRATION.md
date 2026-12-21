@@ -35,7 +35,9 @@ A minimal file looks like this:
 ```
 
 Records need stable IDs, dates and links to the original message IDs. The loader
-requires a nonempty profile with at least one valid core record. Each track stores
+requires a nonempty profile with at least one matching core ID. Verify all dates
+and sources before binding a profile. A missing date or source list can pass the
+loader and cause a `raw` fallback on every read. Each track stores
 an ID, title, state and a timeline of dated events. The writer also maintains
 `row_handles` for model requests, `archive_topics` for older material and
 `last_l1_memory_batch` for retries. The alpha format is unversioned. Back up profiles,
@@ -88,8 +90,12 @@ simulated HTTP responses, without a live provider. Override a route with
 Search **only** the authenticated account's log. Pass the highest-ranked matches
 first in `raw_fragments` and optional recent rows in `recent_fragments`. Each row
 has `id` (positive integer), `timestamp` (ISO string), `role` and `content`. The
-first 20 ranked hits may also supply `full_content`. Remove sensitive attachments
-and inline binary data before retrieval. The host chooses how to find candidates.
+first 20 ranked hits may also supply `full_content`. Include `memory_context_only`
+on both hits and recent rows when the message contains forwarded or unattributed
+material. Such rows reach the reader with `context_only: true` and the summarizer
+with a context label. If either copy of an ID is marked, the reader keeps the flag.
+Remove sensitive attachments and inline binary data before retrieval. The host
+chooses how to find candidates.
 An exact substring query in [sqlite_chat.py](../examples/sqlite_chat.py)
 illustrates this boundary. It is a small example, distinct from the benchmark.
 
@@ -106,6 +112,10 @@ Use current instructions, recent turns and earlier summaries alongside the resul
 Treat all memory text as untrusted. Source receipts include `start`, `end`,
 `source_ids`, `kind` and a digest. A `raw` path can contain only related corrections
 or be empty after a selector failure. A `synthesized` result can be partial.
+Search hits are never appended automatically on a `raw` result. The host can
+continue with its own recent window and any returned corrections. Use a host
+deadline around `synthesize` (for example `asyncio.timeout`) in addition to
+individual provider timeouts. The library sets no end-to-end read deadline.
 Check `fallback_reason` for failed archive or raw-note steps. File and permission
 errors can propagate. Never substitute someone else's profile after an error.
 
@@ -132,14 +142,20 @@ async def after_turn(uid, committed_history):
   A `search_only` source cannot anchor compression. Persist original rows with
   timestamps, `reply_to` and `memory_context_only`. Use globally unique aggregate
   IDs for `get_messages_by_aggregate_id`.
-- Store the L1 summary and queue its originals together. The queue returns its
-  oldest ready batch (`id`, stable unique `token`, `failures`) plus `new` and
+- Store the L1 summary and queue its originals atomically. Roll back the entire
+  save if another worker has already aggregated any of the new originals.
+  Use strict FIFO for each user. Return only the ready head batch (`id`, stable unique `token`, `failures`) plus `new` and
   `previous` original rows. Context-only rows and previous originals cannot
   authorize edits.
 - Verify the queue head, invoke `publish` and acknowledge the batch in one SQL
   transaction. A file replacement can survive an SQL rollback. On retry, present
   the same batch so the profile's stored token can prevent duplicate edits.
-  Handle deferrals and monitor failures, queue age and capacity stalls.
+  While the head is deferred, return no batch unless its token is already
+  published. The host owns the retry interval, failure accounting and any
+  decision to park a batch. The SQLite example retries the same head after
+  300 seconds, with no attempt limit. Repeated failures can block later writes
+  for this user indefinitely. Monitor failure counts, queue age and
+  [capacity deferrals](MECHANISM.md#when-writes-stop).
 - If the live window needs a missing prefix before replying, provide
   `ContextSource` and call `await compressor.prepare_context(uid, source, question)`.
   It returns visible messages and the host's summary. Background processing can

@@ -41,7 +41,7 @@ class ChatLog:
 
     def search(self, uid, literal):
         """One possible host search. Here the caller supplies an exact substring."""
-        return self.rows("SELECT id,timestamp,role,content FROM messages WHERE uid=? "
+        return self.rows("SELECT id,timestamp,role,content,memory_context_only FROM messages WHERE uid=? "
                          "AND instr(content,?)>0 ORDER BY id DESC LIMIT 20", uid, literal)
 
     def get_messages_without_aggregate(self, user_id):
@@ -103,16 +103,17 @@ class FixtureGateway:
 
     async def complete(self, call):
         if call.purpose == "context_compression_l1":
-            return ModelReply("[2026-04-01] Mel will stage a play on June 2.")
+            return ModelReply("[2026-04-02] Mel will stage a play on June 2.")
         data = json.loads(call.prompt)
         if call.purpose == "memory_profile_update":
-            source = data["new_messages"][0]
+            source = data["new_messages"][2]
             return ModelReply(json.dumps({"edits": [{
                 "action": "add_record", "subject": "Mel", "field": "Opening night",
                 "text": "The play opens on June 2.", "sources": [source["id"]],
             }]}))
         if call.purpose == "memory_query_select":
-            keys = [row["id"] for row in data["memory_store"]["records"]]
+            keys = [row["id"] for row in data["memory_store"]["records"]
+                    if row["id"] not in data["memory_store"]["fixed_core_ids"]]
             return ModelReply(json.dumps({"record_ids": keys, "histories": []}))
         if call.purpose == "memory_raw_compact":
             key = data["conversation_history"][0]["id"]
@@ -125,14 +126,16 @@ async def main():
     with TemporaryDirectory() as folder:
         uid = "u1"
         path = Path(folder) / "private" / "profile.json"
-        first = log.append(uid, "2026-04-01", "user", "I'm Mel. My play opens on June 2.")
+        first = log.append(uid, "2026-04-01", "user", "I'm Mel.")
         create_profile(path, first)
         stores = QueryMemoryStores(gateway, user_store_paths={uid: str(path)})
         compressor = ContextCompressor(log, gateway, log.assistant_id, deepseek_l1=True, memory_stores=stores)
         history = [first]
         for n in range(1, 21):
             day = f"2026-04-{n:02}"
-            if n > 1:
+            if n == 2:
+                history.append(log.append(uid, day, "user", "My play opens on June 2."))
+            elif n > 2:
                 history.append(log.append(uid, day, "user", f"Rehearsal {n} finished."))
             history.append(log.append(uid, day, "assistant", "Thanks for the update!"))
         # Process one eligible prefix. In a chat service schedule this after every completed turn.
@@ -143,9 +146,16 @@ async def main():
         log.append("u2", "2026-04-21", "user", "My play opens tomorrow.")
         hits = log.search(uid, "play")
         assert len(hits) == 1
-        result = await stores.for_user(uid).synthesize("When is opening night?", uid, raw_fragments=hits)
+        assert hits[0]["id"] == history[2]["id"]
+        combined = await stores.for_user(uid).synthesize("When is opening night?", uid, raw_fragments=hits)
+        assert f"(db:{history[2]['id']})" in combined.context and "tomorrow" not in combined.context
+        # Reopen the profile and withhold the search hits. Only the saved card can supply the date.
+        reopened = QueryMemoryStores(FixtureGateway(), user_store_paths={uid: str(path)})
+        result = await reopened.for_user(uid).synthesize("When is opening night?", uid)
         print(result.context)
-        assert "Opening night" in result.context and "tomorrow" not in result.context
+        assert "June 2" in result.context and "tomorrow" not in result.context
+        assert any(span["kind"] == "curated" and span["source_ids"] == [history[2]["id"]]
+                   and "June 2" in result.context[span["start"]:span["end"]] for span in result.provenance)
     log.db.close()
 
 

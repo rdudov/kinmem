@@ -4,7 +4,7 @@ import asyncio
 import logging
 from datetime import datetime
 from weakref import WeakValueDictionary
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 from .compression_prompts import (
     LEVEL1_COMPRESS_SYSTEM_PROMPT,
@@ -22,7 +22,7 @@ class ContextCompressor:
 
     def __init__(self, database_manager: ConversationLog,
                  gateway: ModelGateway, assistant_id: str, *, deepseek_l1: bool = False,
-                 memory_stores=None, window: WindowSettings | None = None):
+                 memory_stores=None, window: WindowSettings | Callable[[], WindowSettings] | None = None):
         self.database_manager = database_manager
         self.gateway = gateway
         self.assistant_id = assistant_id
@@ -237,6 +237,8 @@ class ContextCompressor:
         lines = []
         for msg in messages:
             role = "User" if msg['role'] == 'user' else "Assistant"
+            if msg.get("memory_context_only"):
+                role = "Context only (unattributed)"
             timestamp = msg.get('timestamp', '')
             content = msg.get('content', '')
 

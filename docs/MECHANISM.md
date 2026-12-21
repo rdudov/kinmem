@@ -68,6 +68,25 @@ and the eight latest events. It has a separate 90% trigger. If the protected pro
 cannot fit, the write is deferred. Monitor the queue and inspect the cause. The archive
 can grow even when the active profile stays small.
 
+## When writes stop
+
+Corrections and linked historical records can accumulate until the active profile
+cannot fit another update. Retrying alone may never clear the queue. An event sink
+passed as `events=` receives `("memory.profile", "deferred")` with `batch_id`,
+`limit_bytes` and `reason`. The host is asked to defer without counting a failed
+attempt in both cases.
+
+- `profile capacity` means the update could not fit. The same store instance
+  skips further model calls for this batch while its profile snapshot is unchanged.
+  Check the protected records and compaction status on a copy. Preserve the queue,
+  profile, archive and originals together. Resume after an authorized change
+  creates space and verify that the head is acknowledged.
+- `eviction plan unavailable` means planning failed when space was required.
+  Check the underlying error before retrying. This case is not memoized.
+
+There is no automatic expiration of protected records. The library cannot choose
+which personal history the host may remove.
+
 ## Reading for one reply
 
 The selector sees the question and active profile. It chooses existing record and
