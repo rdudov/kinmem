@@ -10,7 +10,7 @@ from .compression_prompts import (
     LEVEL1_COMPRESS_SYSTEM_PROMPT,
     LEVEL1_COMPRESS_USER_PROMPT,
 )
-from .contracts import L1_LEGACY, WRITER, ConversationLog, ModelCall, ModelGateway, WindowSettings
+from .contracts import WRITER, ContextSource, ConversationLog, ModelCall, ModelGateway, WindowSettings
 from .text import PERSISTED_FILE_BLOCK, embedded_image_notice, redact_embedded_image_data
 from .window import filter_history_by_limits, source_id
 
@@ -21,12 +21,11 @@ class ContextCompressor:
     """Compress old messages and queue profile updates."""
 
     def __init__(self, database_manager: ConversationLog,
-                 gateway: ModelGateway, assistant_id: str, *, deepseek_l1: bool = False,
+                 gateway: ModelGateway, assistant_id: str, *,
                  memory_stores=None, window: WindowSettings | Callable[[], WindowSettings] | None = None):
         self.database_manager = database_manager
         self.gateway = gateway
         self.assistant_id = assistant_id
-        self.deepseek_l1 = deepseek_l1
         self.memory_stores = memory_stores
         # A callable so the host can keep reading its own live settings.
         self._window = window if callable(window) else (lambda: window or WindowSettings())
@@ -58,9 +57,12 @@ class ContextCompressor:
         live = [rows.pop(i) for i in ids if i in rows]
         return [*rows.values(), *live] if live else []
 
-    async def prepare_context(self, user_id: str, context_manager,
+    async def prepare_context(self, user_id: str, context_manager: ContextSource,
                               current_message: str, before_message=None):
-        """Wait only if the answer would otherwise lose a persisted prefix."""
+        """Wait only if the answer would otherwise lose a persisted prefix.
+
+        Returns the host's own `context_window` result: visible messages and summary.
+        """
         history = context_manager.get_conversation_history(user_id, before_message=before_message)
 
         def read_window():
@@ -85,7 +87,7 @@ class ContextCompressor:
                         user_id, missing, self.database_manager.get_latest_l1_aggregate(user_id),
                     )
                     visible, summary = context_manager.context_window(user_id, current_message, history)
-        return context_manager._format_messages_with_timestamps(visible), summary
+        return visible, summary
 
     async def compress_context_background(self, user_id: str,
                                           last_context_messages: List[Dict]) -> None:
@@ -100,9 +102,7 @@ class ContextCompressor:
             if self.memory_stores is not None:
                 store = self.memory_stores.writer_for_user(user_id)
                 if store is not None:
-                    await store.update_from_compression(
-                        user_id, self.database_manager, use_deepseek_flash=self.deepseek_l1,
-                    )
+                    await store.update_from_compression(user_id, self.database_manager)
         except Exception:
             logger.exception('Background compression failed for %s', user_id)
 
@@ -165,21 +165,15 @@ class ContextCompressor:
                 new_messages=messages_text
             )
 
-            request = dict(
+            # The budget includes the writer's reasoning as well as the summary.
+            response = (await self.gateway.complete(ModelCall(
                 prompt=user_prompt,
                 system_prompt=LEVEL1_COMPRESS_SYSTEM_PROMPT,
                 purpose="context_compression_l1",
                 user_id=user_id,
-            )
-            if self.deepseek_l1:
-                result = await self.gateway.complete(ModelCall(
-                    **request, model_class=WRITER, max_tokens=6096,
-                ))
-                response = result.content
-            else:
-                response = (await self.gateway.complete(ModelCall(
-                    **request, model_class=L1_LEGACY, max_tokens=2000, temperature=0.3,
-                ))).content
+                model_class=WRITER,
+                max_tokens=6096,
+            ))).content
 
             compressed_content = response.strip()
             if not compressed_content:

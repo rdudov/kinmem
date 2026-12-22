@@ -17,17 +17,14 @@ options vary, so use models your gateway actually supports.
 
 ## Match the measured routing choices
 
-Set `MemorySettings(raw_history_reader=True, profile_row_selection=False)` when
-constructing the registry. Set `deepseek_l1=True` on `ContextCompressor`. For
-direct queue processing the corresponding option is `use_deepseek_flash=True`
-on `update_from_compression`. The flags select model classes and prompt formats.
-The gateway controls the actual provider.
-
-By default the short search note uses `SERVICE`. Without the writer option,
-L1 uses `L1_LEGACY` (a plain text summarizer, try `gemini-3.1-flash-lite`)
-and profile edits use `SERVICE` with a JSON schema. Try `gemini-3.1-flash-lite`
-for those edits as well. These defaults are evaluation candidates. Archive ordering and titles
-still use `WRITER`. Optional row selection applies to the dedicated writer.
+The defaults are the measured route; no option switches it. `ContextCompressor` and
+`update_from_compression` always use the writer route: L1 summaries and profile edits go
+to `WRITER`, the profile comes first in the edit request so consecutive batches share a
+cached prompt prefix, rows are addressed by short handles, and replies are plain JSON
+without `json_schema`. The writer budgets (6,096 tokens for L1, 12,000 for edits and row
+selection) include reasoning. Search hits are read by `READER` with the long note prompt.
+`MemorySettings()` leaves row selection off, as measured. Archive lookup and memory
+selection use `SERVICE`. The gateway controls the actual provider.
 The default `raw_history_input_tokens` is 100,000, estimated from UTF-8 bytes.
 Leave room for the question, system prompt and output in your model's actual window.
 

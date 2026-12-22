@@ -41,14 +41,10 @@ responses and disposable storage. For a live endpoint see the [optional adapter]
 ## Read before a reply
 
 ```python
-from kinmem import MemorySettings, QueryMemoryStores
+from kinmem import QueryMemoryStores
 
 # Configure once using host-owned paths to initialized profiles.
-stores = QueryMemoryStores(
-    gateway,
-    user_store_paths=profile_paths,
-    settings=MemorySettings(raw_history_reader=True),
-)
+stores = QueryMemoryStores(gateway, user_store_paths=profile_paths)
 
 async def recall(user_id, question, search_hits, report_fallback):
     profile = stores.for_user(user_id)

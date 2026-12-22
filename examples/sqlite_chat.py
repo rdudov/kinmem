@@ -129,7 +129,7 @@ async def main():
         first = log.append(uid, "2026-04-01", "user", "I'm Mel.")
         create_profile(path, first)
         stores = QueryMemoryStores(gateway, user_store_paths={uid: str(path)})
-        compressor = ContextCompressor(log, gateway, log.assistant_id, deepseek_l1=True, memory_stores=stores)
+        compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores)
         history = [first]
         for n in range(1, 21):
             day = f"2026-04-{n:02}"

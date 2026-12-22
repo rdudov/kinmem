@@ -47,12 +47,12 @@ async def test_profile_survives_queue_rollback(host, tmp_path):
         finish(*args[:3], interrupted_publish, **kwargs)
 
     log.finish_query_memory_batch = interrupt
-    await store.update_from_compression("a", log, use_deepseek_flash=True)
+    await store.update_from_compression("a", log)
     published = path.read_bytes()
     assert len(json.loads(published)["records"]) == 2
     assert log.db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
     log.finish_query_memory_batch = finish
-    await store.update_from_compression("a", log, use_deepseek_flash=True)
+    await store.update_from_compression("a", log)
     assert log.db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 0
     assert path.read_bytes() == published
     log.db.close()
@@ -118,7 +118,7 @@ async def test_profile_only_recall_needs_the_new_record(host, pending):
     log, path = pending
     paths = {"a": str(path)}
     store = QueryMemoryStores(host["FixtureGateway"](), user_store_paths=paths).for_user("a")
-    await store.update_from_compression("a", log, use_deepseek_flash=True)
+    await store.update_from_compression("a", log)
 
     class Selector:
         def __init__(self, select):
@@ -141,8 +141,7 @@ async def test_profile_only_recall_needs_the_new_record(host, pending):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fence", ["", "```json", "```"])
-@pytest.mark.parametrize("dedicated", [True, False])
-async def test_restore_and_change_archived_record(pending, fence, dedicated):
+async def test_restore_and_change_archived_record(pending, fence):
     from kinmem.profile_eviction import topic_id
 
     log, path = pending
@@ -170,7 +169,7 @@ async def test_restore_and_change_archived_record(pending, fence, dedicated):
             return ModelReply(f"{fence}\r\n{content}\r\n```" if fence else content)
 
     store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
-    await store.update_from_compression("a", log, use_deepseek_flash=dedicated)
+    await store.update_from_compression("a", log)
     updated = json.loads(path.read_bytes())
     assert updated["archive_topics"] == []
     active, = [r for r in updated["records"] if r["id"] == "date"]
@@ -301,7 +300,7 @@ async def test_invalid_writer_replies_do_not_acknowledge_the_batch(pending, repl
             return ModelReply(reply)
 
     store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
-    await store.update_from_compression("a", log, use_deepseek_flash=True)
+    await store.update_from_compression("a", log)
     assert log.db.execute("SELECT failures FROM batches").fetchone()[0] == 1
     assert before == path.read_bytes()
 

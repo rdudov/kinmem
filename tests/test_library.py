@@ -1,15 +1,17 @@
 """Run the library against a gateway built from its public contract."""
 
 import ast
+import hashlib
 import json
 import sys
+from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 
 import pytest
 
 import kinmem
-from kinmem import (L1_LEGACY, READER, SERVICE, WRITER, ContextCompressor, MemorySettings, ModelReply,
+from kinmem import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, ContextCompressor, MemorySettings, ModelReply,
                               QueryMemoryStores, QueryMemorySynthesizer, WindowSettings)
 from kinmem.window import filter_history_by_limits
 
@@ -63,7 +65,7 @@ async def test_reader_with_the_contract_gateway(tmp_path):
     selection = json.dumps({"record_ids": ["r2"], "histories": [{"track_id": "t1", "event_ids": ["t1-e1"]}]})
     gateway = Gateway({"memory_query_select": selection, "memory_raw_compact": "The cat was ill (db:7)."})
     events = []
-    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway, settings=MemorySettings(raw_history_reader=True),
+    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway,
                                    today=lambda: date(2030, 5, 6), events=lambda *a, **k: events.append(a))
     hit = {"id": 7, "timestamp": "2026-01-05T10:00:00", "role": "user", "content": "the cat was ill",
            "full_content": "the cat was ill for a week"}
@@ -73,7 +75,8 @@ async def test_reader_with_the_contract_gateway(tmp_path):
     select, raw = gateway.calls
     assert (select.model_class, raw.model_class) == (SERVICE, READER)
     assert "Today is 2030-05-06." in select.system_prompt
-    assert raw.max_tokens == 5_096 and select.json_schema is not None
+    assert raw.max_tokens == 5_096 and select.json_schema is not None and raw.json_schema is None
+    assert raw.system_prompt == QueryMemorySynthesizer.RAW_HISTORY_SELECTION_PROMPT
     assert [e[0] for e in events] == ["memory.raw_input", "memory.synthesis"]
     assert {7} <= {i for span in result.provenance for i in span["source_ids"]}
 
@@ -83,11 +86,11 @@ async def test_reader_failures_follow_the_table(tmp_path):
     synth = QueryMemorySynthesizer(str(store(tmp_path)), Gateway({}))
     assert (await synth.synthesize("?", "u")).path == "raw"       # empty selector reply
     gateway = Gateway({"memory_query_select": '{"record_ids":[],"histories":[]}', "memory_raw_compact": ""})
-    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway, settings=MemorySettings(raw_history_reader=False))
+    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway)
     hit = {"id": 7, "timestamp": "2026-01-05", "role": "user", "content": "x", "full_content": "x"}
     result = await synth.synthesize("?", "u", raw_fragments=[hit], recent_fragments=[])
     assert result.fallback_reason == "raw_compaction:ValueError"
-    assert gateway.calls[-1].model_class == SERVICE and gateway.calls[-1].max_tokens == 1_000
+    assert gateway.calls[-1].model_class == READER
 
 
 @pytest.mark.asyncio
@@ -106,12 +109,12 @@ async def test_writer_with_and_without_row_selection(tmp_path, select):
     messages = {"new_messages": [{"id": "db:100", "date": "2026-02-01", "role": "user", "evidence": True,
                                   "reply_to": None, "text": "Painted the boat."}], "previous_messages": []}
     (records, tracks, _), payload, entries = await synth._prepare_profile_update(
-        "u", "tok", messages, {"db:100": "2026-02-01"}, True)
+        "u", "tok", messages, {"db:100": "2026-02-01"})
     assert tracks["t1"]["timeline"][-1]["event"] == "Painted the boat."
     assert [c.purpose for c in gateway.calls] == (["memory_profile_select"] if select else []) + ["memory_profile_update"]
     assert all(c.model_class == WRITER for c in gateway.calls)
     writer = gateway.calls[-1]
-    assert (writer.max_tokens, writer.timeout, writer.temperature) == (12_000, 120, 0.0)
+    assert (writer.max_tokens, writer.timeout, writer.temperature, writer.json_schema) == (12_000, 120, 0.0, None)
     assert payload["last_l1_memory_batch"] == "tok" and entries == {}
 
 
@@ -123,8 +126,7 @@ def test_stores_keep_users_apart(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flash", [True, False])
-async def test_l1_goes_through_the_gateway(flash):
+async def test_l1_goes_through_the_gateway():
     class Log:
         assistant_id = "a"
 
@@ -136,13 +138,44 @@ async def test_l1_goes_through_the_gateway(flash):
             return 1
 
     gateway, log = Gateway({"context_compression_l1": " [01.02] — conversation "}), Log()
-    compressor = ContextCompressor(log, gateway, "a", deepseek_l1=flash)
+    compressor = ContextCompressor(log, gateway, "a")
     rows = [{"id": 5, "role": "user", "content": "hello", "timestamp": "2026-02-01T10:00:00"}]
     assert await compressor._create_level1_aggregate("u", rows, None) == 1
     call, = gateway.calls
-    assert call.model_class == (WRITER if flash else L1_LEGACY)
-    assert (call.max_tokens, call.temperature) == ((6096, None) if flash else (2000, 0.3))
+    assert (call.model_class, call.max_tokens, call.temperature, call.json_schema) == (WRITER, 6096, None, None)
     assert log.saved == [("[01.02] — conversation", [5], False)]
+
+
+def test_the_default_configuration_is_the_measured_route():
+    """docs/MODELS.md "Match the measured routing choices": no switch is needed to get it."""
+    assert MODEL_CLASSES == {SERVICE, WRITER, READER, STRONG}
+    assert asdict(MemorySettings()) == {"raw_history_input_tokens": 100_000, "profile_row_selection": False}
+
+
+@pytest.mark.asyncio
+async def test_prepare_context_returns_the_host_window_unchanged():
+    """The host formats its own messages; ContextSource has no private hook."""
+    from kinmem.contracts import ContextSource
+
+    methods = [name for name, value in vars(ContextSource).items() if callable(value) and not name.startswith("__")]
+    assert methods and not [name for name in methods if name.startswith("_")]
+    text = "hello"
+    source = {"id": 1, "user_id": "u", "assistant_id": "a", "sha256": hashlib.sha256(text.encode()).hexdigest()}
+    row = {"role": "user", "content": text, "_memory_source": source}
+
+    class Source:
+        def get_conversation_history(self, user_id, *, before_message=None):
+            return [row]
+
+        def context_window(self, user_id, current_message, history):
+            return history, "summary"
+
+    class Log:
+        def get_messages_without_aggregate(self, user_id):
+            return []
+
+    visible, summary = await ContextCompressor(Log(), Gateway({}), "a").prepare_context("u", Source(), "next")
+    assert visible == [row] and visible[0] is row and summary == "summary"
 
 
 def test_window_policy_takes_the_limits_from_the_host():

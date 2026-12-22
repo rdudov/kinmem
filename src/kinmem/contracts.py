@@ -14,13 +14,12 @@ from typing import Any, Callable, Optional, Protocol
 # ---------------------------------------------------------------------------
 
 # Model classes the library asks for. The host maps each class to a concrete model and provider.
-SERVICE = "service"      # host's cheap default service model
-WRITER = "writer"        # profile writer, row selection, L1, eviction
+SERVICE = "service"      # memory and archive selection: short structured replies
+WRITER = "writer"        # L1 summaries, profile edits, row selection, archive ranking and titles
 READER = "reader"        # reads raw-history search hits and leaves a note
 STRONG = "strong"        # history compaction
-L1_LEGACY = "l1_legacy"  # L1 compression when the writer is off
 
-MODEL_CLASSES = frozenset({SERVICE, WRITER, READER, STRONG, L1_LEGACY})
+MODEL_CLASSES = frozenset({SERVICE, WRITER, READER, STRONG})
 
 
 @dataclass(frozen=True)
@@ -108,9 +107,8 @@ class ContextSource(Protocol):
 
     def get_conversation_history(self, user_id: str, *, before_message: Optional[dict] = None) -> list[dict]: ...
 
-    def context_window(self, user_id: str, current_message: str, history: list[dict]) -> tuple[list[dict], str]: ...
-
-    def _format_messages_with_timestamps(self, messages: list[dict]) -> list[dict]: ...
+    def context_window(self, user_id: str, current_message: str, history: list[dict]) -> tuple[list[dict], str]:
+        """Return the visible recent messages and the host's summary of older turns."""
 
 
 # ---------------------------------------------------------------------------
@@ -127,12 +125,9 @@ class MemorySettings:
 
     # Budget of the raw-history note input, in estimated tokens.
     raw_history_input_tokens: int = 100_000
-    # The writer's row-selection call (memory_profile_select). Off (default): the writer sees the
-    # whole profile.
+    # The writer's row-selection call (memory_profile_select). Off (default, as measured): the
+    # writer sees the whole profile.
     profile_row_selection: bool = False
-    # True: the READER model with its long prompt reads the search hits; False: the SERVICE model
-    # with the short prompt.
-    raw_history_reader: bool = False
 
 
 @dataclass(frozen=True)

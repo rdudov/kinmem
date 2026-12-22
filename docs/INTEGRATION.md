@@ -18,6 +18,7 @@ A minimal file looks like this:
 
 ```json
 {
+  "user_name": "Sam",
   "core_ids": ["intro"],
   "records": [
     {
@@ -34,7 +35,9 @@ A minimal file looks like this:
 }
 ```
 
-Records need stable IDs, dates and links to the original message IDs. The loader
+Records need stable IDs, dates and links to the original message IDs. The optional
+`user_name` is the name your account holds for this user. Archive titles omit it and
+keep everyone else's names. Kinmem never guesses it from the profile. The loader
 requires a nonempty profile with at least one matching core ID. Verify all dates
 and sources before binding a profile. A missing date or source list can pass the
 loader and cause a `raw` fallback on every read. Each track stores
@@ -82,8 +85,8 @@ python examples/chat_gateway.py
 The adapter expects support for `max_completion_tokens`, temperature and non-strict
 JSON schema responses. Adjust these options to your endpoint. It was checked with
 simulated HTTP responses, without a live provider. Override a route with
-`KINMEM_SERVICE_MODEL`, `KINMEM_WRITER_MODEL`, `KINMEM_READER_MODEL`,
-`KINMEM_STRONG_MODEL` or `KINMEM_L1_LEGACY_MODEL`.
+`KINMEM_SERVICE_MODEL`, `KINMEM_WRITER_MODEL`, `KINMEM_READER_MODEL` or
+`KINMEM_STRONG_MODEL`.
 
 ## 3. Read before answering
 
@@ -129,9 +132,7 @@ and a retry policy appropriate to your service.
 ```python
 from kinmem import ContextCompressor
 
-compressor = ContextCompressor(
-    log, gateway, log.assistant_id, deepseek_l1=True, memory_stores=stores,
-)
+compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores)
 
 async def after_turn(uid, committed_history):
     await compressor.compress_context_background(uid, committed_history)
@@ -158,7 +159,8 @@ async def after_turn(uid, committed_history):
   [capacity deferrals](MECHANISM.md#when-writes-stop).
 - If the live window needs a missing prefix before replying, provide
   `ContextSource` and call `await compressor.prepare_context(uid, source, question)`.
-  It returns visible messages and the host's summary. Background processing can
+  It returns the visible messages and summary from your `context_window`, unchanged.
+  Background processing can
   also be used independently.
 
 For persisted file excerpts the recognized format is `[FILE CONTENT name]`, a newline,

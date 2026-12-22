@@ -145,8 +145,8 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
     records["core"] = {"id": "core", "subject": "Anna", "field": "name", "value": "Anna", "status": "current",
                        "dates": ["2026-01-01"], "source_ids": ["db:90"]}
     path = tmp_path / "store.json"
-    path.write_text(json.dumps({"core_ids": ["core"], "records": list(records.values()), "tracks": []},
-                               ensure_ascii=False))
+    path.write_text(json.dumps({"user_name": "Anna", "core_ids": ["core"], "records": list(records.values()),
+                                "tracks": []}, ensure_ascii=False))
 
     def writer(call):
         source = json.loads(call.prompt)["new_messages"][0]["id"]
@@ -165,9 +165,11 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
     synth = Small(str(path), gateway, events=lambda *a, **f: events.append((a, f)))
     messages = {"new_messages": [{"id": "db:100", "date": "2026-07-01", "role": "user", "evidence": True,
                                   "reply_to": None, "text": "I live in Leeds."}], "previous_messages": []}
-    proposal, payload, entries = await synth._prepare_profile_update("u", "tok", messages, {"db:100": "2026-07-01"}, True)
+    proposal, payload, entries = await synth._prepare_profile_update("u", "tok", messages, {"db:100": "2026-07-01"})
     assert entries and payload["archive_topics"]
     assert all(t["title"].endswith("from the model") for t in payload["archive_topics"])
+    titles_call, = [c for c in gateway.calls if c.purpose == "memory_profile_eviction_titles"]
+    assert "Omit the user's own name (Anna)." in titles_call.system_prompt
     (stage, fields), = [(a, f) for a, f in events if a[0] == "memory.eviction"]
     assert stage == ("memory.eviction", "planned")
     assert fields["eviction_order"] == fields["eviction_titles"] == "model"
@@ -193,6 +195,29 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
     assert card["field"] in result.context
     assert any(span["source_ids"] == [int(card["source_ids"][0][3:])]
                and card["field"] in result.context[span["start"]:span["end"]] for span in result.provenance)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_name", ["Anna", None])
+async def test_a_frequent_partner_keeps_their_name_in_archive_titles(user_name):
+    """Only the name the host stored is omitted; frequency in the profile says nothing about identity."""
+    records = {f"r{i}": {"id": f"r{i}", "subject": "Maria", "field": f"concert {i}", "value": FILLER,
+                         "status": "current", "dates": [f"2026-0{i + 1}-01"], "source_ids": [f"db:{i + 1}"]}
+               for i in range(8)}
+
+    def name_after_partner(call):
+        blocks = json.loads(call.prompt)["blocks"]
+        return json.dumps({"titles": [{"block": b["block"], "title": f"Maria's concert {b['block']}"}
+                                      for b in blocks]})
+
+    gateway = Gateway(order_blocks, name_after_partner)
+    topics, _ = await plan_eviction(gateway, "u", (records, {}, []), (dict(records), {}), [], 10**9, 4,
+                                    user_name=user_name)
+    naming, = [c for c in gateway.calls if c.purpose == "memory_profile_eviction_titles"]
+    assert "Maria" not in naming.system_prompt
+    expected = "Omit the user's own name (Anna)." if user_name else "Omit the user's own name."
+    assert expected in naming.system_prompt
+    assert topics and all(t["title"].startswith("Maria's concert") for t in topics)
 
 
 def test_blocks_use_source_ids_and_whole_structured_labels():

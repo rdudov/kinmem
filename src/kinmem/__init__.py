@@ -5,7 +5,7 @@ handles, apply_edits) -> eviction into the archive. Read: raw-history note from 
 plus cards and stories chosen by a model, rendered into one context block with receipts.
 """
 
-from .contracts import (L1_LEGACY, MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, BatchQueue, ContextSource,
+from .contracts import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, BatchQueue, ContextSource,
                         ConversationLog, MemorySettings, ModelCall, ModelGateway, ModelReply, WindowSettings)
 from .l1 import ContextCompressor
 from .synthesis import (EvictionPlanUnavailable, MemorySynthesisResult, ProfileCapacityError, QueryMemoryStores,
@@ -13,7 +13,7 @@ from .synthesis import (EvictionPlanUnavailable, MemorySynthesisResult, ProfileC
 
 __all__ = [
     "BatchQueue", "ContextCompressor", "ContextSource", "ConversationLog", "EvictionPlanUnavailable",
-    "L1_LEGACY", "MODEL_CLASSES", "MemorySettings", "MemorySynthesisResult", "ModelCall", "ModelGateway",
+    "MODEL_CLASSES", "MemorySettings", "MemorySynthesisResult", "ModelCall", "ModelGateway",
     "ModelReply", "ProfileCapacityError", "QueryMemoryStores", "QueryMemorySynthesizer", "READER", "SERVICE",
     "STRONG", "WRITER", "WindowSettings",
 ]
