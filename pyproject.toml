@@ -16,9 +16,13 @@ keywords = ["conversation", "memory", "retrieval", "chatbot", "llm"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
-  "Operating System :: POSIX",
   "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
   "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Typing :: Typed",
 ]
 
 [project.urls]
@@ -35,7 +39,7 @@ providers = ["aiohttp>=3.9"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-kinmem = ["profile_handle_words.txt"]
+kinmem = ["profile_handle_words.txt", "py.typed"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

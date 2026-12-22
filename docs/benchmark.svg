@@ -1,85 +1,80 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="620" viewBox="0 0 920 620" role="img" aria-labelledby="title description">
-  <title id="title">Memory quality and input size across nine approaches</title>
-  <desc id="description">On 80 probes in one synthetic Russian-language conversation, full history scored 89.4 percent with 120,478 input tokens. The original profile and search system scored 83.8 percent with 6,375 input tokens at the answer model. Retrieval and writing are measured separately.</desc>
-  <rect width="920" height="620" fill="#fafbf9" rx="18"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="552" viewBox="0 0 920 552" role="img" aria-labelledby="title description">
+  <title id="title">Answer quality and input tokens of seven memory approaches</title>
+  <desc id="description">Mean score over the English and Russian runs and two judges, on 80 probes in one synthetic year of chat. Entire history scored 86.4 percent with 117,367 answer input tokens per probe. Kinmem scored 77.3 percent with 6,597.</desc>
+  <rect width="920" height="552" fill="#fafbf9" rx="18"/>
   <g font-family="Lato, Arial, sans-serif" fill="#122d35">
     <text x="32" y="46" font-weight="700" font-size="29">How much of a year fits in a reply?</text>
-    <text x="32" y="78" fill="#455e63" font-size="18">Synthetic chat in Russian  ·  1,396 messages  ·  80 probes  ·  Original application</text>
+    <text x="32" y="78" fill="#455e63" font-size="18">Synthetic chat  ·  1,396 messages  ·  80 probes  ·  tokens from the English run</text>
     <g font-size="16" font-weight="700" fill="#455e63">
       <text x="32" y="124">Context supplied</text>
-      <text x="302" y="124">GLM-5.4 score (% of maximum)</text>
-      <text x="888" y="124" text-anchor="end">Answer input tokens</text>
+      <text x="262" y="124">Score: English and Russian, two judges</text>
+      <text x="770" y="114" text-anchor="end">Answer input</text>
+      <text x="770" y="134" text-anchor="end">per probe</text>
+      <text x="888" y="114" text-anchor="end">All input,</text>
+      <text x="888" y="134" text-anchor="end">whole run</text>
     </g>
-    <path d="M32 137H888" stroke="#bccbc9"/>
-    <rect x="16" y="182" width="888" height="41" rx="8" fill="#dcf3ea"/>
-    <g transform="translate(0 161)" font-size="19" font-weight="700">
-      <text x="32" y="6">Full history</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="264.55" height="14" rx="4" fill="#325b78"/>
-      <text x="669" y="6" text-anchor="end">89.4%</text>
-      <text x="888" y="6" text-anchor="end">120,478</text>
+    <path d="M32 147H888" stroke="#bccbc9"/>
+    <g transform="translate(0 168)" font-size="19" font-weight="700">
+      <text x="32" y="6">Entire history</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="241.94" height="14" rx="4" fill="#325b78"/>
+      <text x="612" y="6" text-anchor="end">86.4%</text>
+      <text x="770" y="6" text-anchor="end">117,367</text>
+      <text x="888" y="6" text-anchor="end">9.39M</text>
     </g>
-    <g transform="translate(0 203)" font-size="19" font-weight="700" fill="#00583f">
-      <text x="32" y="6">Profile + history search</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="247.90" height="14" rx="4" fill="#00704f"/>
-      <text x="669" y="6" text-anchor="end">83.8%</text>
-      <text x="888" y="6" text-anchor="end">6,375</text>
+    <rect x="16" y="191" width="888" height="41" rx="8" fill="#dcf3ea"/>
+    <g transform="translate(0 212)" font-size="19" font-weight="700" fill="#00583f">
+      <text x="32" y="6">Kinmem</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="216.56" height="14" rx="4" fill="#00704f"/>
+      <text x="612" y="6" text-anchor="end">77.3%</text>
+      <text x="770" y="6" text-anchor="end">6,597</text>
+      <text x="888" y="6" text-anchor="end">11.03M</text>
     </g>
-    <g transform="translate(0 245)" font-size="19" font-weight="400">
+    <g transform="translate(0 256)" font-size="19" font-weight="400">
       <text x="32" y="6">Full-text search</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="188.70" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">63.8%</text>
-      <text x="888" y="6" text-anchor="end">6,225</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="173.69" height="14" rx="4" fill="#879faa"/>
+      <text x="612" y="6" text-anchor="end">62.0%</text>
+      <text x="770" y="6" text-anchor="end">6,077</text>
+      <text x="888" y="6" text-anchor="end">1.52M</text>
     </g>
-    <g transform="translate(0 287)" font-size="19" font-weight="400">
+    <g transform="translate(0 300)" font-size="19" font-weight="400">
       <text x="32" y="6">Message embeddings</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="172.05" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">58.1%</text>
-      <text x="888" y="6" text-anchor="end">6,399</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="171.50" height="14" rx="4" fill="#879faa"/>
+      <text x="612" y="6" text-anchor="end">61.3%</text>
+      <text x="770" y="6" text-anchor="end">6,684</text>
+      <text x="888" y="6" text-anchor="end">0.84M</text>
     </g>
-    <g transform="translate(0 329)" font-size="19" font-weight="400">
+    <g transform="translate(0 344)" font-size="19" font-weight="400">
       <text x="32" y="6">Keyword search</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="172.05" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">58.1%</text>
-      <text x="888" y="6" text-anchor="end">5,727</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="165.38" height="14" rx="4" fill="#879faa"/>
+      <text x="612" y="6" text-anchor="end">59.1%</text>
+      <text x="770" y="6" text-anchor="end">5,612</text>
+      <text x="888" y="6" text-anchor="end">1.48M</text>
     </g>
-    <g transform="translate(0 371)" font-size="19" font-weight="400">
+    <g transform="translate(0 388)" font-size="19" font-weight="400">
       <text x="32" y="6">Fact embeddings</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="155.40" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">52.5%</text>
-      <text x="888" y="6" text-anchor="end">5,520</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="150.50" height="14" rx="4" fill="#879faa"/>
+      <text x="612" y="6" text-anchor="end">53.8%</text>
+      <text x="770" y="6" text-anchor="end">5,291</text>
+      <text x="888" y="6" text-anchor="end">2.27M</text>
     </g>
-    <g transform="translate(0 413)" font-size="19" font-weight="400">
+    <g transform="translate(0 432)" font-size="19" font-weight="400">
       <text x="32" y="6">Rolling summary</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="149.85" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">50.6%</text>
-      <text x="888" y="6" text-anchor="end">5,285</text>
+      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
+      <rect x="262" y="-7" width="142.62" height="14" rx="4" fill="#879faa"/>
+      <text x="612" y="6" text-anchor="end">50.9%</text>
+      <text x="770" y="6" text-anchor="end">5,254</text>
+      <text x="888" y="6" text-anchor="end">0.73M</text>
     </g>
-    <g transform="translate(0 455)" font-size="19" font-weight="400">
-      <text x="32" y="6">Last 30 messages</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="123.95" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">41.9%</text>
-      <text x="888" y="6" text-anchor="end">3,626</text>
-    </g>
-    <g transform="translate(0 497)" font-size="19" font-weight="400">
-      <text x="32" y="6">Question only</text>
-      <rect x="302" y="-7" width="296" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="302" y="-7" width="99.90" height="14" rx="4" fill="#879faa"/>
-      <text x="669" y="6" text-anchor="end">33.8%</text>
-      <text x="888" y="6" text-anchor="end">584</text>
-    </g>
-    <path d="M32 522H888" stroke="#bccbc9"/>
+    <path d="M32 462H888" stroke="#bccbc9"/>
     <g font-size="17" fill="#35545a">
-      <text x="32" y="550">GLM-5.4 gave equal scores on 63 probes. Full history won 12 and profile search won 5 (p = 0.14).</text>
-      <text x="32" y="578">The answer model received 18.9× fewer input tokens with profile search. Other models also read</text>
-      <text x="32" y="601">48,807 tokens per query for retrieval and 9,313 per user turn for writing, on average.</text>
+      <text x="32" y="492">With Kinmem the answer model read 17.8× fewer input tokens than with the entire history.</text>
+      <text x="32" y="516">Writing and recall run on other models and made its whole-run input larger.</text>
     </g>
   </g>
 </svg>

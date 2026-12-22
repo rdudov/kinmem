@@ -1,142 +1,209 @@
-# How a conversation becomes memory
+# How Kinmem works
 
-Imagine an assistant helping two friends prepare for separate moves. Both mention a
-van and a sofa. One signs a lease. The other cancels. Before retrieving anything, the
-host resolves the authenticated account and assistant, then scopes the log, queue,
-search and profile to that pair. Even the best ranking model cannot repair a mix-up here.
+Kinmem has two paths. **Write** runs after each committed turn, off the reply path: old turns
+become summaries, and the summarized messages update the user's profile. **Read** runs before
+a reply: a few model calls choose what the profile and the search hits say about the current
+message, and code renders it into one bounded block with source references.
 
-## Four views of one conversation
+Each step names the method you call or the library calls, the `purpose` of its model call, the
+[model class](MODELS.md) and the module. The [Reference](REFERENCE.md) has the exact
+signatures; [Storage](STORAGE.md) has the tables.
 
-| View | What it can tell you | Where it lives |
+## What memory is made of
+
+| View | What it tells the assistant | Where it lives |
 | --- | --- | --- |
-| Messages | The exact words, speaker, reply and date | Host's conversation log |
-| Summaries | What happened in an older stretch of the chat | Host's summary table |
-| Cards | The current answer to a recurring question, with dates and source IDs | Profile records |
-| Stories | How a thread developed, including decisions and reversals | Profile tracks and dated events |
+| Messages | The exact words, speaker, reply and date | Your chat table |
+| Summaries | What happened in an older stretch of the chat | Your summaries table |
+| Records ("cards") | The current answer to a recurring question, with dates and message IDs | Profile `records` |
+| Stories | How a thread developed: decisions, reversals, outcomes | Profile `tracks`, dated events |
+| Archive | Older records and events, found by topic title | Archive topics |
 
-A story can preserve why the sofa was listed even after a card says the user is staying
-in Leeds. The words “we might move” remain a possibility. A suggestion by the assistant
-cannot serve as evidence of the user's decision.
+Example: in April the user says they are moving to Porto, in May that the move fell through.
+A record says they are staying in Leeds; the story keeps why the sofa was listed. An assistant's
+suggestion is never evidence of the user's decision.
 
-```text
-After each committed turn
-  messages -> recent window -> older prefix -> dated summary + queued originals
-                                                     |
-                                      proposed edits and source IDs
-                                                     |
-                                   validation -> cards and stories <-> archive
+## Write: after a turn
 
-Before each reply
-  scoped chat search + recent fragments -> reading note -----+
-  current question + profile index -> selected IDs ----------+-> context + source spans
-  relevant archive topics -> selected records and events ----+
+```mermaid
+sequenceDiagram
+    participant App as Your app
+    participant CC as ContextCompressor<br/>(l1.py)
+    participant Log as Your ConversationLog
+    participant QMS as QueryMemorySynthesizer<br/>(synthesis.py)
+    participant GW as Your ModelGateway
+    participant PS as ProfileStore
+
+    App->>CC: compress_context_background(user, history)
+    CC->>Log: get_messages_without_aggregate
+    Note over CC: keep 8–15 recent exchanges verbatim,<br/>pick the overflowing prefix
+    CC->>GW: context_compression_l1 · WRITER
+    GW-->>CC: summary text
+    CC->>Log: save_l1_batch (summary + mark rows + queue IDs, one transaction)
+    CC->>QMS: update_from_compression(user, log)
+    QMS->>Log: next_query_memory_batch → head batch, rows read by ID
+    opt profile has an archive
+        QMS->>GW: memory_archive_lookup · SERVICE
+        QMS->>PS: load_topics
+    end
+    opt MemorySettings.profile_row_selection
+        QMS->>GW: memory_profile_select · WRITER
+    end
+    QMS->>GW: memory_profile_update · WRITER
+    GW-->>QMS: {"edits": [...]}
+    Note over QMS: validate edits (profile_updates.apply_edits)
+    opt profile above 80% of 180,000 bytes
+        QMS->>GW: memory_profile_eviction · WRITER
+        QMS->>GW: memory_profile_eviction_titles · WRITER
+    end
+    QMS->>Log: finish_query_memory_batch(publish)
+    Log->>PS: publish → save_profile (version check) in the same transaction
+    opt stories above 90%
+        QMS->>GW: memory_history_compaction · STRONG
+        QMS->>PS: save_profile(compacted=...)
+    end
 ```
 
-## Writing after a turn
+| # | Step | Method | `purpose` · class | Module |
+| --- | --- | --- | --- | --- |
+| 1 | Keep the recent exchanges; choose the oldest overflowing exchanges | `ContextCompressor.compress_context_background` | — | `l1.py`, `window.py` |
+| 2 | Summarize them (or rewrite the previous summary with them, up to 20 messages) | `_create_level1_aggregate` | `context_compression_l1` · `WRITER` | `l1.py`, `compression_prompts.py` |
+| 3 | Store the summary, mark the originals, queue their IDs — one transaction | your `save_l1_batch` | — | your code |
+| 4 | Take the queue head; read its rows from the log by ID | `update_from_compression` → your `next_query_memory_batch` | — | `synthesis.py` |
+| 5 | Bring back archive topics the batch may touch | `lookup_topics` | `memory_archive_lookup` · `SERVICE` | `profile_eviction.py` |
+| 6 | Optional: narrow the profile the writer sees | `_select_profile_rows` | `memory_profile_select` · `WRITER` | `synthesis.py`, `profile_rows.py` |
+| 7 | Propose edits from the user's new messages | `_prepare_profile_update` | `memory_profile_update` · `WRITER` | `synthesis.py`, `profile_updates.py` |
+| 8 | Validate every edit against sources, targets and limits | `apply_edits` | — | `profile_updates.py` |
+| 9 | Over 80%: move old rows into archive topics, ranked and titled by a model | `plan_eviction` | `memory_profile_eviction`, `memory_profile_eviction_titles` · `WRITER` | `profile_eviction.py` |
+| 10 | Write the profile and acknowledge the batch in one transaction | your `finish_query_memory_batch` → `ProfileStore.save_profile` | — | your code, `sqlite_store.py` |
+| 11 | Over 90%: summarize old story events by period | `compact_histories` | `memory_history_compaction` · `STRONG` | `synthesis.py` |
 
-1. **Keep the recent exchange intact.** A user message and the assistant messages
-   that follow it stay together. The default window keeps at least 8 and at most
-   15 exchanges with a soft limit of 20,000 characters. The minimum takes precedence.
-2. **Compress a prefix.** The background compressor checks durable message IDs and
-   content hashes. As the window fills, it summarizes older exchanges, extending
-   the previous summary from its original messages when the combined batch fits
-   within 20 messages. The host stores a summary and queues the originals together.
-3. **Propose changes from original messages.** A model reads the profile plus the
-   batch. Only eligible new user messages can support edits. Earlier messages and
-   assistant responses can supply context. Explicit corrections repair errors.
-   A genuine change of state keeps the old value as history. A batch with nothing
-   new can return an empty edit list.
-4. **Validate and publish.** Code checks the operation, source and target IDs, field
-   limits and consistency of removals with corrections. A bad edit can reject the
-   entire batch. The writer route substitutes short, stable identifiers to reduce
-   copying mistakes. The original source IDs go back into the stored data.
+What the writer may do (step 7–8): add, change or correct records; add stories and events;
+correct or remove them. Only eligible **new user messages** support an edit: earlier messages
+and assistant replies are context. A real change of state keeps the old value as a historical
+record; a correction repairs it in place and records `corrected_on`. A batch with nothing new
+returns an empty edit list. Rows are addressed by short handles in the request (fewer copying
+mistakes) and mapped back to IDs in code. One invalid edit rejects the whole batch.
 
-These checks establish that a source exists and is eligible. A valid ID cannot prove
-that a paraphrase is faithful. Review the underlying messages when a fact matters.
+These checks prove that a source exists and is eligible. They cannot prove that a paraphrase
+is faithful; when a fact matters, read the cited messages.
 
-## Staying within the active profile budget
+## The queue
 
-The active write budget is 180,000 UTF-8 bytes. At 80% the writer can move eligible
-rows into indexed archive topics, aiming for 70%. Core facts, new changes, linked
-corrections and other protected data stay active. Code groups rows using source IDs,
-structured labels, dates and proximity. A model ranks blocks and proposes titles.
-An unavailable ranking falls back to age order. The index and each archive topic have
-separate 8,000-byte limits. Original records remain in the archive.
+### Why a queue and not just a background task
 
-For long stories, compaction can summarize older events while retaining source links
-and the eight latest events. It has a separate 90% trigger. If the protected profile
-cannot fit, the batch fails with `profile_capacity` and is eventually dropped; see
-[When a batch fails](#when-a-batch-fails). The archive can grow even when the active
-profile stays small.
+The summary (step 3) and the profile edit (step 10) are separate commits with a slow model call
+between them. A fire-and-forget task after each turn would lose the pending edit on any restart
+or crash, could run two edits of one user at once across workers, and could apply them out of
+order. The queue, stored in your database, makes the work:
 
-## When a batch fails
+- **durable**: a batch survives restarts until it is acknowledged;
+- **ordered**: strictly FIFO per user, so edits follow the conversation;
+- **exactly-once**: the profile write and the acknowledgment commit together; a retry after a
+  crash cannot apply an edit twice;
+- **decoupled**: the reply never waits for the writer.
 
-A batch that cannot be written is deferred and tried again after the host's retry
-interval. After `MemorySettings.max_failures` counted failures (3 by default) the
-library acknowledges it without writing: the batch's facts never reach the profile,
-and the queue moves on to the next batch. The original messages stay in the host's
-log. Failures belong to a batch: a batch published after some failures takes its
-count with it, and the next one starts from zero. A head whose stored count already
-reaches `max_failures` when it is taken, for example after the setting was lowered, is
-dropped at once without another model call.
+It holds message IDs only. Rows are read from the log when the batch is processed, and
+`finish_query_memory_batch` checks they still read the same. A background task is still how
+the work is *started* (`compress_context_background` runs one); the queue is what makes it
+safe to lose that task.
 
-Each step is logged at WARNING by `kinmem.synthesis` with batch and message IDs,
-never message text, and reported to an event sink passed as `events=`:
+### When a batch fails
 
-- `("memory.profile", "deferred")` with `batch_id`, `reason`, `failures` (the count
-  after this attempt) and `counted`;
-- `("memory.profile", "dropped")` with `batch_id`, `reason` (of the last failure),
-  `failures` and `message_ids` of the batch's new messages.
+```mermaid
+flowchart TD
+    H["next_query_memory_batch → head"] --> X{"failures ≥ max_failures?"}
+    X -- yes --> D0["drop: reason failures_exhausted"]
+    X -- no --> P["prepare and publish"]
+    P -- ok --> ACK["acknowledged, profile written"]
+    P -- "conflict / queue_changed" --> R{"3rd time in this call?"}
+    R -- no --> H
+    R -- yes --> DEF0["defer, not counted"]
+    P -- "any other failure" --> F["failures + 1"]
+    F --> Y{"failures = max_failures?"}
+    Y -- no --> DEF["defer, counted; retry after your interval"]
+    Y -- yes --> D["drop: acknowledge without writing"]
+```
 
-`reason` is one of the constants in `kinmem.contracts`:
+- **Counted failures** (an empty or unparsable reply, an invalid edit, a full profile, …):
+  the head is deferred until your retry time. At `MemorySettings.max_failures` (default 3)
+  the library **drops** it: it acknowledges the batch through `finish_query_memory_batch`
+  with a `publish` that writes nothing. The batch's facts never reach the profile; the
+  original messages stay in your log. Later batches proceed.
+- **Not counted**: a `conflict` (another writer changed the profile; the batch is prepared
+  again on fresh data) and `queue_changed` (the head or its rows changed). After three in a
+  row within one call the head is deferred without counting.
+- Each deferral and drop is logged at WARNING on `kinmem.synthesis` and reported as a
+  `("memory.profile", "deferred" | "dropped")` [event](REFERENCE.md#events-logs-and-reason-codes)
+  with a reason code. Watch `dropped`.
 
-| Code | Counted | Meaning |
+A full profile is the case to watch: when protected rows (core records, corrections and their
+history) leave no room, every batch fails with `profile_capacity` and is dropped. The queue keeps
+moving, but new facts are lost until space is made. The library does not choose which personal
+history to delete.
+
+## Read: before a reply
+
+```mermaid
+sequenceDiagram
+    participant App as Your app
+    participant QMS as QueryMemorySynthesizer<br/>(synthesis.py)
+    participant GW as Your ModelGateway
+    participant PS as ProfileStore
+
+    App->>App: search this user's log → raw_fragments
+    App->>QMS: synthesize(question, user, raw_fragments, recent_fragments)
+    QMS->>PS: load_profile (reparsed only if the version changed)
+    QMS->>GW: memory_query_select · SERVICE (JSON schema)
+    GW-->>QMS: record_ids, histories, archive_topic_ids
+    opt archive topics requested
+        QMS->>PS: load_topics
+        QMS->>GW: memory_archive_select · SERVICE
+    end
+    opt fragments passed
+        QMS->>GW: memory_raw_compact · READER
+        GW-->>QMS: note citing db:IDs
+    end
+    Note over QMS: render records, stories, corrections<br/>and the note, build provenance
+    QMS-->>App: MemorySynthesisResult(context, path, provenance)
+    App->>App: answer model reads context as untrusted data
+```
+
+| # | Step | Method | `purpose` · class | Module |
+| --- | --- | --- | --- | --- |
+| 1 | Search the authenticated user's log; your choice of method | your code | — | your code |
+| 2 | Choose existing record and event IDs, and up to two archive topics | `synthesize` | `memory_query_select` · `SERVICE` | `synthesis.py` |
+| 3 | Choose rows from those archive topics | `_select_archived` | `memory_archive_select` · `SERVICE` | `synthesis.py` |
+| 4 | Fit recent rows and hits into the reader budget, oldest to newest | `_raw_history_payload` | — | `synthesis.py` |
+| 5 | Write a short note from the hits, citing `db:<id>` | `synthesize` | `memory_raw_compact` · `READER` | `synthesis.py` |
+| 6 | Render the stored text of the chosen rows, add related corrections, append the note; record receipts | `_render`, `_related_updates` | — | `synthesis.py`, `provenance.py` |
+
+Models only choose IDs and write the note; the facts in the block are the stored text, rendered
+by code. If the selector fails, the result has `path="raw"` and contains only corrections
+related to the hits, or nothing: the hits themselves are not added. If the archive or reader
+step fails, the block keeps the profile part and `fallback_reason` says what was skipped.
+
+## Limits
+
+| Limit | Value | Where |
 | --- | --- | --- |
-| `empty_reply` | yes | The writer returned nothing (refusal, timeout, reasoning used the whole budget). |
-| `unparsable` | yes | The writer's reply is not one JSON object. |
-| `invalid_edit:<check>` | yes | An edit failed validation; `<check>` is one of `kinmem.profile_updates.INVALID_EDIT_CHECKS`. |
-| `archive_lookup_failed` | yes | The archive topic lookup reply was unusable, or the topics could not be read. |
-| `archive_overlap` | yes | A restored archive topic repeats rows of the active profile. |
-| `profile_capacity` | yes | The update does not fit the active profile, even after eviction. |
-| `eviction_plan_unavailable` | yes | Space was needed and the eviction plan failed. |
-| `profile_unavailable` | yes | The stored profile could not be loaded. |
-| `unexpected_error` | yes | Any other exception; its class name is logged. |
-| `conflict` | no | Another writer changed the profile during preparation. |
-| `queue_changed` | no | The head was acknowledged elsewhere or a source message changed. |
-| `failures_exhausted` | — | Only in `dropped`: the head already had `max_failures` counted failures when it was taken, so it was not tried again. The host does not store reasons, so the last one is unknown. |
+| Recent window | 8–15 exchanges, soft 20,000 characters; the minimum wins | `WindowSettings` |
+| One summary covers at most | 20 messages before a new one starts | `ContextCompressor.L1_MESSAGES_THRESHOLD` |
+| Active profile, write budget | 180,000 UTF-8 bytes | `MAX_ACTIVE_STORE_BYTES` |
+| Active profile, load ceiling | 230,000 bytes | `MAX_ACTIVE_LOAD_BYTES` |
+| Archive moves start / aim for | 80% / 70% of the budget | `PROFILE_EVICTION_TRIGGER`, `HISTORY_COMPACTION_TARGET` |
+| Archive topic / archive index | 8,000 bytes each | `profile_eviction.TOPIC_BYTES`, `INDEX_BYTES` |
+| Story compaction starts | 90%; keeps the 8 newest events of each story | `HISTORY_COMPACTION_TRIGGER` |
+| Edits per writer reply | 24 | `profile_updates` |
+| Message text the writer reads | 16,000 bytes per message, 100,000 per batch | `profile_updates.update_input` |
+| Failures before a batch is dropped | 3 | `MemorySettings.max_failures` |
+| Conflicts before a deferral | 3 per call | `PROFILE_CONFLICT_ATTEMPTS` |
+| Selected per read | 6 core records, 8 records, 2 stories × 8 events, 2 archive topics | `MAX_QUERY_RECORDS`, `MAX_HISTORIES`, `MAX_EVENTS_PER_HISTORY` |
+| Reader input | 100,000 estimated tokens (UTF-8 bytes / 3) | `MemorySettings.raw_history_input_tokens` |
+| Returned block | 6,500 characters, of which the note up to 2,000 | `MAX_CONTEXT_CHARS`, `MAX_RAW_HISTORY_CONTEXT_CHARS` |
+| End-to-end read deadline | none: wrap `synthesize` yourself | — |
 
-A conflict is not the batch's fault, so it never counts and never drops a batch. The
-batch is prepared again on fresh data. After three conflicts in a row within one call
-(`QueryMemorySynthesizer.PROFILE_CONFLICT_ATTEMPTS`) the head is deferred without a
-counted failure, with a WARNING and a `deferred` event with `counted` false. An ordinary
-race, such as a compaction finishing during preparation, resolves on the second
-attempt. Each attempt is a new paid model call, so persistent contention is reported
-rather than retried without end.
+Offsets in `provenance` address Python characters of the exact returned block. A `db:` citation
+in the reader's note records the model's attribution, which can be wrong.
 
-Corrections and linked historical records can accumulate until the active profile
-cannot fit another update. Then every batch fails with `profile_capacity`: the same
-profile handle calls the writer once per batch and skips the model on retries while
-the profile is unchanged, then drops the batch. The queue keeps moving, but new facts
-are lost until space is made. Watch for `profile_capacity`. There is no automatic
-expiration of protected records. The library cannot choose which personal history the
-host may remove.
-
-## Reading for one reply
-
-The selector sees the question and active profile. It chooses existing record and
-event IDs. Code renders the stored text, including up to six core records, eight other
-cards and two stories with up to eight events each. The selector may also request
-details from up to two indexed archive topics. A title alone supplies no evidence.
-
-The host passes ranked search results and optional recent fragments. Kinmem reserves
-room for recent turns, adds matches, removes duplicate IDs and presents them in
-chronological order. A model writes a short note with message references. Those
-references help bring related corrections into the answer context.
-
-The resulting block has a 6,500-character ceiling, including up to 2,000 characters
-of search notes. Search input can be much larger. [Compare the measured costs](BENCHMARK.md).
-Offsets in `provenance` address Python string characters in the exact returned context.
-Editing the block invalidates those offsets. A citation in a model-written note
-records attribution and can still be wrong.
-
-[Connect your app](INTEGRATION.md) · [Model choices](MODELS.md) · [Back to Kinmem](../README.md)
+[Reference](REFERENCE.md) · [Storage](STORAGE.md) · [Models](MODELS.md) · [Back to Kinmem](../README.md)

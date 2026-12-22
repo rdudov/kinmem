@@ -172,6 +172,15 @@ unanswered rather than scoring a half-built profile.
 
 ## The published run, and what the harness here does differently
 
+`docs/BENCHMARK.md` shows seven of the nine systems (`no_memory` and `window` are left out
+there, not here). Its score is the mean of four numbers per system: this run's two judges, and
+the two judges of the earlier Russian run of the original application. For `ours` the Russian
+numbers are those of its comparable `s8-stack` arm, 0.7937 and 0.8125
+([`results/en-2026-12-22/VERDICT.md`](results/en-2026-12-22/VERDICT.md) §1); for the other
+systems they are `russian_reference` in
+[`report-en.json`](results/en-2026-12-22/report-en.json). Its token counts are this run's,
+judging excluded.
+
 [`results/en-2026-12-22`](results/en-2026-12-22/README.md) holds the run the documentation
 quotes. It was made with the companion application as the host of `ours`, on kinmem `0.1.0a1`
 (`9c6c8ef`). **The harness in this repository does not reproduce those numbers, and no run of it

@@ -164,7 +164,7 @@ async def test_l1_goes_through_the_gateway():
 
 
 def test_the_default_configuration_is_the_measured_route():
-    """docs/MODELS.md "Match the measured routing choices": no switch is needed to get it."""
+    """docs/MODELS.md "What the defaults already fix": no switch is needed to get it."""
     assert MODEL_CLASSES == {SERVICE, WRITER, READER, STRONG}
     assert asdict(MemorySettings()) == {"raw_history_input_tokens": 100_000, "profile_row_selection": False,
                                          "max_failures": 3}

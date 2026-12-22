@@ -6,12 +6,13 @@ and archives are plaintext JSON in the host's database and can contain sensitive
 personal data. Restrict access to that database as you would to the chat log.
 
 Scope every search, queue, cache, source lookup and profile to the same user and
-assistant. Keep shared profiles free of private information. Treat retrieved text
+assistant. Treat retrieved text
 and all model output as untrusted data. A source reference cannot authorize actions
 or verify a claim. Avoid recording prompts, messages, credentials and profile data
 in diagnostics. Decide how to handle retention, export and deletion across the
 log, summaries, queues, profiles, archives, caches, backups and model providers
-before deploying. There is no built-in cascade deletion.
+before deploying. There is no built-in cascade deletion; [Storage](docs/STORAGE.md) lists
+where personal data is kept and how to delete one user's data.
 
 ## Reporting an issue
 

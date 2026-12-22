@@ -7,6 +7,18 @@ every breaking change is listed here.
 
 ### Added
 
+- Documentation rewritten around the two calls an application makes. The README shows
+  "remember after a turn" and "recall before a reply" with what goes in and what comes out.
+  New `docs/REFERENCE.md` (every public name, the host protocols with their transaction
+  rules, row formats, events and reason codes, every model call by `purpose`, a code map)
+  and `docs/STORAGE.md` (what the host stores, what Kinmem stores, where personal data is,
+  deleting one user's data). `docs/MECHANISM.md` has Mermaid diagrams of both paths and a
+  table of limits. `docs/BENCHMARK.md` and its chart show one score per system, the mean of
+  the English and Russian runs and both judges, with answer and whole-run token counts.
+- `py.typed`, Python version classifiers and `Typing :: Typed`. The `Operating System ::
+  POSIX` classifier is gone: the core has no OS-specific code since profiles moved to a
+  database, and CI runs on Linux only.
+
 - `benchmark/`: the dataset, the method and the harness behind `docs/BENCHMARK.md`. The
   conversation (1,396 messages) and its 80 probes in English and Russian with their digests
   and the record of the translation, `METHOD.md`, the harness `bench/`, `audit.py`, the

@@ -15,6 +15,10 @@ python examples/sqlite_chat.py
 python -m build
 ```
 
+The [code map](docs/REFERENCE.md#code-map) says which module owns which stage. Keep
+[`docs/REFERENCE.md`](docs/REFERENCE.md) in step with any change to a public name, a protocol,
+an event or a model call.
+
 Without the `providers` extra the adapter tests in `tests/test_providers.py` are
 skipped; CI runs the suite both without and with it. Keep the runtime independent
 of model SDKs. Include tests for failure paths and cross-user isolation when
