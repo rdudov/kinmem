@@ -417,6 +417,33 @@ async def test_max_failures_is_a_setting(pending):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failures, max_failures", [(3, 3), (5, 3), (2, 1)])
+async def test_a_head_already_at_max_failures_is_dropped_without_another_attempt(pending, caplog, failures,
+                                                                                 max_failures):
+    """A stored count at or above the limit, also after max_failures was lowered, drops the head unprepared."""
+    log = pending
+    snapshot = stored(log)
+    with log.db:
+        log.db.execute("UPDATE batches SET failures=?", (failures,))
+    queue_second_batch(log)
+    events = []
+    gateway = Scripted()        # would publish "Scripted fact" if it were asked
+    store = QueryMemoryStores(gateway, log.profiles, settings=MemorySettings(max_failures=max_failures),
+                              events=lambda *a, **k: events.append((a, k))).for_user("a")
+    await store.update_from_compression("a", log)
+    assert gateway.calls == [] and stored(log) == snapshot
+    assert events == [(("memory.profile", "dropped"),
+                       {"batch_id": 1, "reason": "failures_exhausted", "failures": failures,
+                        "message_ids": [1, 2, 3]})]
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        f"Query-memory batch 1 dropped after {failures} failures: failures_exhausted; messages [1, 2, 3]"]
+    await store.update_from_compression("a", log)       # the following head proceeds as usual
+    assert gateway.calls == ["memory_profile_update"] and tuple(queued(log)) == (0, 0)
+    assert [r["value"] for r in records(log)] == ["I'm Mel.", "Scripted fact"]
+    assert [r["source_ids"] for r in records(log)][1] == ["db:4"]
+
+
+@pytest.mark.asyncio
 async def test_context_only_survives_summary_search_and_deduplication(host, pending):
     log = pending
     log.db.execute("UPDATE messages SET memory_context_only=1 WHERE id=3")

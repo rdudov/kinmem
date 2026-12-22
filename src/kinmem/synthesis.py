@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import date
 
 from .contracts import (ARCHIVE_LOOKUP_FAILED, ARCHIVE_OVERLAP, CONFLICT, EMPTY_REPLY, EVICTION_PLAN_UNAVAILABLE,
-                        INVALID_EDIT, PROFILE_CAPACITY, PROFILE_UNAVAILABLE, QUEUE_CHANGED, READER, SERVICE, STRONG,
+                        FAILURES_EXHAUSTED, INVALID_EDIT, PROFILE_CAPACITY, PROFILE_UNAVAILABLE, QUEUE_CHANGED, READER, SERVICE, STRONG,
                         UNEXPECTED_ERROR, UNPARSABLE, WRITER, MemorySettings, ModelCall, ModelGateway,
                         ProfileConflict, ProfileStore, Today, EventSink, no_events)
 from .text import MEMORY_START, MEMORY_END, parse_write_reply
@@ -376,6 +376,11 @@ Good summary
             if queued is None:
                 return
             batch, rows = queued
+            if batch["failures"] >= self.settings.max_failures:
+                # Exhausted before this call, e.g. after max_failures was lowered: drop it
+                # unprepared. The host keeps no reason, so the last one is not known here.
+                self._drop(user_id, database, batch, rows, batch["failures"], FAILURES_EXHAUSTED)
+                return
             token = batch["token"]
             version = self._version
             prepared = None
@@ -423,8 +428,12 @@ Good summary
                            self.settings.max_failures, reason, detail)
             self._report("deferred", batch_id=batch["id"], reason=reason, failures=failures, counted=True)
             return
-        # Acknowledge without publishing. If the head moved or its messages changed, it is no
-        # longer the batch that failed: leave it for the next call to prepare.
+        self._drop(user_id, database, batch, rows, failures, reason, detail)
+
+    def _drop(self, user_id: str, database, batch, rows, failures: int, reason: str, detail: str = "") -> None:
+        """Acknowledge the head batch without publishing anything, then log and report it."""
+        # If the head moved or its messages changed, it is no longer the batch that failed:
+        # leave it for the next call to prepare.
         if not database.finish_query_memory_batch(user_id, batch, rows, lambda: None):
             return
         message_ids = [row["id"] for row in rows["new"] if row is not None]

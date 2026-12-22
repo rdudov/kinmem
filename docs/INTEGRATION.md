@@ -160,7 +160,8 @@ async def after_turn(uid, committed_history):
   Any other failure is counted: the library defers the head with
   `count_failure=True`, and at `MemorySettings.max_failures` (3) it acknowledges the
   head through `finish_query_memory_batch` without writing anything, so later
-  batches proceed. The host stores only `failures` and its retry time; the SQLite
+  batches proceed. A head that already has `max_failures` failures when it is taken
+  is acknowledged the same way before any model call. The host stores only `failures` and its retry time; the SQLite
   example retries after 300 seconds. Watch the `deferred` and `dropped` events
   described in [When a batch fails](MECHANISM.md#when-a-batch-fails).
 - If the live window needs a missing prefix before replying, provide

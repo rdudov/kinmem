@@ -203,6 +203,10 @@ PROFILE_CAPACITY = "profile_capacity"                    # the update does not f
 EVICTION_PLAN_UNAVAILABLE = "eviction_plan_unavailable"  # space was needed and planning failed
 PROFILE_UNAVAILABLE = "profile_unavailable"              # the stored profile could not be loaded
 UNEXPECTED_ERROR = "unexpected_error"                    # any other exception (class name is logged)
+# Only for "dropped": the head already had max_failures counted failures when it was taken
+# (for example after max_failures was lowered), so it is dropped without another attempt.
+# The host does not keep reasons, so the reason of its last failure is unknown.
+FAILURES_EXHAUSTED = "failures_exhausted"
 # Not counted as failures: the batch is prepared again on fresh data.
 CONFLICT = "conflict"                                    # another writer changed the profile (version check)
 QUEUE_CHANGED = "queue_changed"                          # the head moved or a source message changed

@@ -76,7 +76,9 @@ interval. After `MemorySettings.max_failures` counted failures (3 by default) th
 library acknowledges it without writing: the batch's facts never reach the profile,
 and the queue moves on to the next batch. The original messages stay in the host's
 log. Failures belong to a batch: a batch published after some failures takes its
-count with it, and the next one starts from zero.
+count with it, and the next one starts from zero. A head whose stored count already
+reaches `max_failures` when it is taken, for example after the setting was lowered, is
+dropped at once without another model call.
 
 Each step is logged at WARNING by `kinmem.synthesis` with batch and message IDs,
 never message text, and reported to an event sink passed as `events=`:
@@ -101,6 +103,7 @@ never message text, and reported to an event sink passed as `events=`:
 | `unexpected_error` | yes | Any other exception; its class name is logged. |
 | `conflict` | no | Another writer changed the profile during preparation. |
 | `queue_changed` | no | The head was acknowledged elsewhere or a source message changed. |
+| `failures_exhausted` | — | Only in `dropped`: the head already had `max_failures` counted failures when it was taken, so it was not tried again. The host does not store reasons, so the last one is unknown. |
 
 A conflict is not the batch's fault, so it never counts and never drops a batch. The
 batch is prepared again on fresh data. After three conflicts in a row within one call

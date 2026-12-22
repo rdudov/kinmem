@@ -44,7 +44,10 @@ every breaking change is listed here.
   writes nothing, logged at WARNING and reported as `("memory.profile", "dropped")`
   with `batch_id`, `failures`, `reason` and `message_ids`. Hosts no longer own a
   terminal policy; they store `failures` and a retry time. Remove any parking or
-  attempt limit of your own.
+  attempt limit of your own. A head that already has `max_failures` failures when
+  it is taken, such as a batch left over from the old unbounded retries or one
+  counted under a higher setting, is dropped before any model call with reason
+  `failures_exhausted`.
   - A full profile (`profile_capacity`) and a failed eviction plan now count as
     failures, so a full profile no longer stops the queue. Its batches are dropped
     and their facts are lost from the profile until space is made.
@@ -56,7 +59,8 @@ every breaking change is listed here.
     names: the constants in `kinmem.contracts` (`empty_reply`, `unparsable`,
     `invalid_edit:<check>`, `archive_lookup_failed`, `archive_overlap`,
     `profile_capacity`, `eviction_plan_unavailable`, `profile_unavailable`,
-    `unexpected_error`, `conflict`, `queue_changed`). Old reasons with spaces
+    `unexpected_error`, `conflict`, `queue_changed`, and `failures_exhausted` for a
+    head dropped on arrival). Old reasons with spaces
     (`profile capacity`, `eviction plan unavailable`) are gone.
   - `apply_edits` raises `kinmem.profile_updates.InvalidEdit` (a `ValueError`)
     whose `check` names the failed check, instead of free-text `ValueError`s. An
