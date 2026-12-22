@@ -2,12 +2,11 @@
 
 import asyncio
 import os
-from pathlib import Path
-from tempfile import TemporaryDirectory
+import sqlite3
 
 from openai import APIError, AsyncOpenAI
 
-from kinmem import MODEL_CLASSES, ModelCall, ModelReply, QueryMemoryStores
+from kinmem import MODEL_CLASSES, ModelCall, ModelReply, QueryMemoryStores, SQLiteProfileStore
 from quickstart import create_profile
 
 
@@ -50,15 +49,14 @@ async def main():
     default = os.environ["KINMEM_MODEL"]
     models = {role: os.getenv(f"KINMEM_{role.upper()}_MODEL", default) for role in MODEL_CLASSES}
     async with AsyncOpenAI(max_retries=0) as client:
-        with TemporaryDirectory() as folder:
-            path = Path(folder) / "profile.json"
-            create_profile(path, {"id": 1, "role": "user", "timestamp": "2026-03-04",
-                                  "content": "Please call me Sam."})
-            stores = QueryMemoryStores(ChatGateway(client, models), user_store_paths={"u1": str(path)})
-            result = await stores.for_user("u1").synthesize("What should you call me?", "u1")
-            if result.path != "synthesized":
-                raise RuntimeError(f"Check endpoint and model options ({result.fallback_reason})")
-            print(result.context)
+        store = SQLiteProfileStore(sqlite3.connect(":memory:"), assistant_id="demo")
+        create_profile(store, "u1", {"id": 1, "role": "user", "timestamp": "2026-03-04",
+                                     "content": "Please call me Sam."})
+        stores = QueryMemoryStores(ChatGateway(client, models), store)
+        result = await stores.for_user("u1").synthesize("What should you call me?", "u1")
+        if result.path != "synthesized":
+            raise RuntimeError(f"Check endpoint and model options ({result.fallback_reason})")
+        print(result.context)
 
 
 if __name__ == "__main__":

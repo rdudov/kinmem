@@ -100,7 +100,7 @@ class ContextCompressor:
                         user_id, messages, self.database_manager.get_latest_l1_aggregate(user_id),
                     )
             if self.memory_stores is not None:
-                store = self.memory_stores.writer_for_user(user_id)
+                store = self.memory_stores.for_user(user_id)
                 if store is not None:
                     await store.update_from_compression(user_id, self.database_manager)
         except Exception:
@@ -186,7 +186,7 @@ class ContextCompressor:
                 user_id, compressed_content, messages_to_compress,
                 existing_aggregate, extend,
                 update_memory=self.memory_stores is not None
-                and self.memory_stores.writer_for_user(user_id) is not None,
+                and self.memory_stores.for_user(user_id) is not None,
                 previous_originals=existing_messages,
             )
             if not aggregate_id:

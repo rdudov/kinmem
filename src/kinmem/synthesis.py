@@ -3,21 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import hashlib
 import json
 import logging
-import os
 import re
-import tempfile
 import time
-from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
-from pathlib import Path
 
-from .contracts import (READER, SERVICE, STRONG, WRITER, MemorySettings, ModelCall, ModelGateway, Today,
-                        EventSink, no_events)
+from .contracts import (READER, SERVICE, STRONG, WRITER, MemorySettings, ModelCall, ModelGateway, ProfileConflict,
+                        ProfileStore, Today, EventSink, no_events)
 from .text import MEMORY_START, MEMORY_END, parse_write_reply
 from .provenance import compact_spans, db_source_ids, memory_diagnostics, source_span
 from .profile_eviction import TOPIC_BYTES, TOPICS_PER_LOOKUP, lookup_topics, plan_eviction, topic_id
@@ -37,6 +32,10 @@ class EvictionPlanUnavailable(ProfileCapacityError):
     """The capacity decision could not be made on this attempt."""
 
 
+class _NoProfile(LookupError):
+    """The store holds no profile for this user."""
+
+
 @dataclass(frozen=True)
 class MemorySynthesisResult:
     """Memory context plus the analytics row that explains its route."""
@@ -49,112 +48,34 @@ class MemorySynthesisResult:
     provenance: tuple[dict, ...] = ()
 
 
-def _store_files(profile: Path) -> tuple[Path, ...]:
-    """The profile, its archive and the three lock files reserved for one store."""
-    return (
-        profile,
-        profile.with_name(f"{profile.stem}.archive.json"),
-        profile.with_name(f"{profile.name}.lock"),
-        profile.with_name(f"{profile.name}.update.lock"),
-        profile.with_name(f"{profile.name}.compaction.lock"),
-    )
-
-
-def _open_lock(path: Path):
-    """Keep new locks private without changing permissions on existing files."""
-    return open(path, "a", opener=lambda name, flags: os.open(name, flags, 0o600))
-
-
-def _file_keys(path: Path):
-    # A name reserves future files, including locks. An inode catches hard links.
-    yield path.resolve()
-    try:
-        info = path.stat()
-    except FileNotFoundError:
-        return
-    yield info.st_dev, info.st_ino
-
-
-def _conflicting_stores(paths: dict[str | None, Path]) -> set[str | None]:
-    """Check all configured paths before exposing a shared or private profile."""
-    claimed = {}
-    private_profiles = set()
-    disabled = set()
-    for owner, profile in paths.items():
-        try:
-            files = [set(_file_keys(path)) for path in _store_files(profile)]
-        except (OSError, RuntimeError, ValueError):
-            disabled.add(owner)
-            continue
-        if owner is not None:
-            # Preserve the first private binding for duplicate profiles.
-            if not private_profiles.isdisjoint(files[0]):
-                disabled.add(owner)
-                continue
-            private_profiles.update(files[0])
-        # Shared/private overlap or a sidecar collision endangers both owners.
-        for keys in files:
-            for key in keys:
-                if key in claimed:
-                    disabled.update((owner, claimed[key]))
-                else:
-                    claimed[key] = owner
-    return disabled
-
-
 class QueryMemoryStores:
-    """Bind profiles to users. Only explicitly shared profiles are readable by everyone.
+    """Profiles of one assistant, each bound to its own user.
 
-    Supply trusted, stable paths and keep their directories under host control.
-    This registry checks file identities at construction, before opening profiles.
+    `store` holds the profiles; its assistant must be the one whose log feeds the writer.
+    A user without a profile, or whose profile fails to load, gets None and never another
+    user's profile.
     """
 
-    def __init__(
-        self,
-        gateway: ModelGateway,
-        shared_store_path: str | None = None,
-        user_store_paths: dict[str, str] | None = None,
-        **synthesizer_options,
-    ) -> None:
-        self._shared = None
+    def __init__(self, gateway: ModelGateway, store: ProfileStore, **synthesizer_options) -> None:
+        self._gateway = gateway
+        self._store = store
+        self._options = synthesizer_options
         self._per_user: dict[str, QueryMemorySynthesizer] = {}
-        paths = {None: Path(shared_store_path).absolute()} if shared_store_path else {}
-        for user_id, path in (user_store_paths or {}).items():
-            if not isinstance(user_id, str):
-                raise TypeError("Store bindings require string user IDs")
-            if path:
-                paths[user_id] = Path(path).absolute()
-        disabled = _conflicting_stores(paths)
-        for owner, path in paths.items():
-            if owner in disabled:
-                logger.error("Store disabled due to conflicting or inaccessible paths")
-                continue
-            try:
-                store = QueryMemorySynthesizer(str(path), gateway, **synthesizer_options)
-            except Exception:
-                logger.exception("Could not load a memory store")
-                continue
-            if owner is None:
-                store._read_only = True
-                self._shared = store
-            else:
-                store._owner = owner
-                self._per_user[owner] = store
-
-    @property
-    def has_any_store(self) -> bool:
-        return self._shared is not None or bool(self._per_user)
 
     def for_user(self, user_id: str) -> "QueryMemorySynthesizer | None":
-        """Return the user's profile or the explicitly shared read-only fallback."""
-        return self._per_user.get(str(user_id), self._shared)
-
-    def writer_for_user(self, user_id: str) -> "QueryMemorySynthesizer | None":
-        """Only write a profile with an explicit one-user binding."""
-        return self._per_user.get(str(user_id))
-
-    def enabled_for(self, user_id: str) -> bool:
-        return self.for_user(user_id) is not None
+        """Return the user's profile handle, or None."""
+        user_id = str(user_id)
+        handle = self._per_user.get(user_id)
+        if handle is None:
+            try:
+                handle = QueryMemorySynthesizer(self._store, user_id, self._gateway, **self._options)
+            except _NoProfile:
+                return None
+            except Exception:
+                logger.exception("Could not load a memory profile")
+                return None
+            self._per_user[user_id] = handle
+        return handle
 
 
 class QueryMemorySynthesizer:
@@ -357,143 +278,109 @@ Good summary
   a fact or losing a condition, a required date or an outcome. This leaves the entire story
   unchanged. Never return only some periods."""
 
-    def __init__(self, store_path: str, gateway: ModelGateway, *, settings: MemorySettings | None = None,
-                 today: Today | None = None, events: EventSink | None = None) -> None:
-        (self.store_path, self._archive_path, self._lock_path, self._update_lock_path,
-         self._compaction_lock_path) = _store_files(Path(store_path).absolute())
-        self._owner: str | None = None
-        self._read_only = False
+    # Fresh preparations of one batch after its profile changed under it (CAS conflicts).
+    PROFILE_CONFLICT_ATTEMPTS = 3
+
+    def __init__(self, store: ProfileStore, user_id: str, gateway: ModelGateway, *,
+                 settings: MemorySettings | None = None, today: Today | None = None,
+                 events: EventSink | None = None) -> None:
+        self._store = store
+        self._owner = str(user_id)
         self.gateway = gateway
         self.settings = settings or MemorySettings()
         self._today = today or date.today
         self._events = events or no_events
-        self._loaded_signature: tuple[int, int, int] | None = None
+        self._version: int | None = None
+        self._writing = False
         self._reload_if_changed()
         self._capacity_stall = None
         self._history_compaction_failures = 0
         self._next_history_compaction_at = 0.0
         self.raw_history_input_tokens = max(1_000, self.settings.raw_history_input_tokens)
-        if not self.records or not self.core_ids:
-            raise ValueError("memory query store requires records and core_ids")
-
-    def _check_writable(self) -> None:
-        if self._read_only:
-            raise PermissionError("Shared profiles are read-only")
 
     def _check_owner(self, user_id: str) -> None:
-        if self._owner is not None and self._owner != str(user_id):
+        if self._owner != str(user_id):
             raise PermissionError("This profile is bound to another user")
 
-    @staticmethod
-    def _signature(stat: os.stat_result) -> tuple[int, int, int]:
-        return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
-
     def _reload_if_changed(self) -> None:
-        """Read the store again when another process has replaced it."""
-        signature = self._signature(self.store_path.stat())
-        if signature == self._loaded_signature:
+        """Load the profile again when another writer has changed it."""
+        loaded = self._store.load_profile(self._owner)
+        if loaded is None:
+            raise _NoProfile("no memory profile for this user")
+        payload, version = loaded
+        if version == self._version:
             return
-        payload = json.loads(self.store_path.read_bytes())
         records = {record["id"]: record for record in payload.get("records") or []}
         core_ids = [record_id for record_id in payload.get("core_ids") or [] if record_id in records][:6]
+        if not records or not core_ids:
+            raise ValueError("memory query store requires records and core_ids")
         if self._active_bytes({**payload, "core_ids": core_ids}) > self.MAX_ACTIVE_LOAD_BYTES:
             raise ValueError(f"active memory query store exceeds {self.MAX_ACTIVE_LOAD_BYTES} bytes")
         self._stored_payload = payload
         self.core_ids = core_ids
         self.records = records
         self.tracks = {item["id"]: item for item in payload.get("tracks") or []}
-        self._loaded_signature = signature
-
-    @contextmanager
-    def _locked_store(self):
-        """Hold the store's lock file and the latest records for one read-modify-write."""
-        with _open_lock(self._lock_path) as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self._reload_if_changed()
-            yield
-
-    def _write_store(self) -> None:
-        """Atomically write the profile."""
-        self._replace_json(self.store_path, {**self._stored_payload, "tracks": list(self.tracks.values())})
-        self._loaded_signature = self._signature(self.store_path.stat())
-
-    def _replace_json(self, path: Path, payload: dict) -> None:
-        handle, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.chmod(temporary_name, 0o600)
-            os.replace(temporary_name, path)
-            self._sync_store_directory()
-        except Exception:
-            try:
-                os.unlink(temporary_name)
-            except FileNotFoundError:
-                pass
-            raise
-
-    def _sync_store_directory(self):
-        fd = os.open(self.store_path.parent, os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        self._version = version
 
     async def update_from_compression(self, user_id: str, database) -> None:
-        """Process the oldest committed L1 batch off the answer path."""
+        """Process the oldest committed L1 batch off the answer path.
+
+        Updates and compaction of this handle never overlap; a call made while either runs
+        returns at once. A write from anywhere else is caught by the store's version check,
+        and the batch is then prepared again on the fresh profile.
+        """
         self._check_owner(user_id)
-        self._check_writable()
-        with _open_lock(self._update_lock_path) as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return
-            published_token = None
+        if getattr(database, "assistant_id", None) != self._store.assistant_id:
+            raise PermissionError("The conversation log belongs to another assistant")
+        if self._writing:
+            return
+        self._writing = True
+        try:
+            await self._update_from_compression(user_id, database)
+        finally:
+            self._writing = False
+        if self._history_compaction_due():
+            await self.compact_histories()
+
+    async def _update_from_compression(self, user_id: str, database) -> None:
+        for _attempt in range(self.PROFILE_CONFLICT_ATTEMPTS):
             load_error = None
             try:
                 self._reload_if_changed()
-                published_token = self._stored_payload.get("last_l1_memory_batch")
             except Exception as exc:
                 load_error = exc
-            queued = database.next_query_memory_batch(user_id, published_token=published_token)
+            queued = database.next_query_memory_batch(user_id)
             if queued is None:
                 return
             batch, rows = queued
             token = batch["token"]
-            published = published_token == token
-            snapshot = self._loaded_signature
+            version = self._version
             prepared = None
 
             def publish():
-                nonlocal published
                 if prepared is not None:
-                    self._write_profile_update(*prepared)
-                    published = True
+                    payload, entries = prepared
+                    self._version = None    # reload whatever the host transaction leaves behind
+                    self._store.save_profile(user_id, payload, version, topics=entries)
 
             try:
                 if load_error is not None:
                     raise load_error
-                if not published:
-                    if self._capacity_stall == (token, snapshot):
-                        raise ProfileCapacityError
-                    messages, evidence = update_input(rows["new"], rows["previous"])
-                    if evidence:
-                        prepared = await self._prepare_profile_update(user_id, token, messages, evidence)
-                with self._locked_store():
-                    if snapshot != self._loaded_signature:
-                        raise ValueError("profile changed before application")
-                    if published:
-                        self._sync_store_directory()
-                    database.finish_query_memory_batch(
-                        user_id, batch, rows, publish, published_token=published_token,
-                    )
+                if self._capacity_stall == (token, version):
+                    raise ProfileCapacityError
+                messages, evidence = update_input(rows["new"], rows["previous"])
+                if evidence:
+                    prepared = await self._prepare_profile_update(user_id, messages, evidence)
+                if database.finish_query_memory_batch(user_id, batch, rows, publish):
+                    return
+                # Another worker acknowledged the head, or a source message changed.
+            except ProfileConflict:
+                pass
             except ProfileCapacityError as exc:
                 if isinstance(exc, EvictionPlanUnavailable):
                     reason = "eviction plan unavailable"
                 else:
-                    self._capacity_stall = token, snapshot
+                    self._capacity_stall = token, version
                     reason = "profile capacity"
                 database.defer_query_memory_batch(user_id, token, count_failure=False)
                 logger.warning("Query-memory batch %s deferred: %s", batch["id"], reason)
@@ -502,17 +389,17 @@ Good summary
                                  limit_bytes=self.MAX_ACTIVE_STORE_BYTES)
                 except Exception:
                     logger.exception("Could not report profile deferral")
+                return
             except Exception as exc:
-                # Even if the file was replaced just before a directory sync
-                # failed, its marker keeps the next attempt on the ACK path.
-                database.defer_query_memory_batch(user_id, token, count_failure=not published)
-                logger.warning("Query-memory batch %s deferral requested (count_failure=%s): %s",
-                               batch["id"], not published, type(exc).__name__)
-            if self._history_compaction_due():
-                await self.compact_histories()
+                database.defer_query_memory_batch(user_id, token, count_failure=True)
+                logger.warning("Query-memory batch %s deferral requested (count_failure=True): %s",
+                               batch["id"], type(exc).__name__)
+                return
+        # The profile or the queue kept changing under this worker: no failure of the batch.
+        database.defer_query_memory_batch(user_id, token, count_failure=False)
+        logger.warning("Query-memory batch %s deferred: profile kept changing during preparation", batch["id"])
 
-    async def _prepare_profile_update(self, user_id, token, messages, evidence):
-        snapshot = self._loaded_signature
+    async def _prepare_profile_update(self, user_id, messages, evidence):
         index = self._stored_payload.get("archive_topics", [])
         restored = {}
         if index:
@@ -537,9 +424,6 @@ Good summary
             user_id=user_id, model_class=WRITER, max_tokens=self.PROFILE_WRITER_MAX_TOKENS,
             timeout=self.PROFILE_WRITER_TIMEOUT,
         ))
-        self._reload_if_changed()
-        if snapshot != self._loaded_signature:
-            raise ValueError("profile changed during the model call")
         response, repaired = handles.translate(parse_write_reply(call.content), back)
         if repaired:
             logger.info("Query-memory profile update: %d handle(s) one letter off restored", repaired)
@@ -560,7 +444,7 @@ Good summary
                         del pool[row["id"]]
         index = [row for row in index if row["id"] not in restored_ids]
         row_handles = handles.retained(new_records, new_tracks)
-        payload = self._profile_payload(token, proposal, index, row_handles)
+        payload = self._profile_payload(proposal, index, row_handles)
         size = self._active_bytes(payload)
         entries = {}
         if size >= self.PROFILE_EVICTION_TRIGGER * self.MAX_ACTIVE_STORE_BYTES:
@@ -585,12 +469,12 @@ Good summary
                     for row in rows:
                         del pool[row["id"]]
                 index.append(summary)
-                payload = self._profile_payload(token, proposal, index, row_handles)
+                payload = self._profile_payload(proposal, index, row_handles)
                 if self._active_bytes(payload) <= target:
                     break
         if self._active_bytes(payload) > self.MAX_ACTIVE_STORE_BYTES:
             raise ProfileCapacityError
-        return proposal, payload, entries
+        return payload, entries
 
     async def _select_profile_rows(self, user_id, messages, records, tracks) -> list[str]:
         """Rows the writer will see: protected and recent rows plus those the selection call names.
@@ -615,31 +499,18 @@ Good summary
         chosen = base_rows(records, tracks, self.core_ids)
         return chosen + [row for row in selected if row not in chosen]
 
-    def _profile_payload(self, token: str, proposal, index, row_handles) -> dict:
+    def _profile_payload(self, proposal, index, row_handles) -> dict:
         records, tracks, core_ids = proposal
         old = self._stored_payload
         # Keep the stored order of surviving records and append new ones.
         pending = records.copy()
         retained = [pending.pop(record["id"]) for record in old.get("records", []) if record["id"] in pending]
         payload = {**old, "records": [*retained, *pending.values()], "core_ids": core_ids,
-                   "tracks": list(tracks.values()), "last_l1_memory_batch": token}
+                   "tracks": list(tracks.values())}
         if index or "archive_topics" in old:
             payload["archive_topics"] = index.copy()
         payload["row_handles"] = row_handles
         return payload
-
-    def _write_profile_update(self, proposal, payload, entries) -> None:
-        if entries:
-            self._append_history_archive([], topics=entries)
-        previous = self.records, self.tracks, self.core_ids, self._stored_payload
-        self.records, self.tracks, self.core_ids = proposal
-        self._stored_payload = payload
-        try:
-            self._write_store()
-        except BaseException:
-            self.records, self.tracks, self.core_ids, self._stored_payload = previous
-            self._loaded_signature = None
-            raise
 
     @staticmethod
     def _payload_bytes(payload: dict) -> int:
@@ -664,29 +535,27 @@ Good summary
     async def compact_histories(self) -> dict:
         """Merge old history events into dated period summaries until the store is near 70%.
 
-        Runs outside the answer path, at most once at a time per store across
-        processes. Every replaced event is appended to the
-        archive beside the store before the store is rewritten. Any failed
-        check leaves that history as it was. Returns counts only.
+        Runs outside the answer path and never alongside an update of this handle. The
+        replaced events are stored with the profile in one write, guarded by its version.
+        Any failed check leaves that history as it was. Returns counts only.
         """
         report = {
             "status": "skipped", "compacted_tracks": 0, "rejected_tracks": 0,
             "events_before": 0, "events_after": 0, "bytes_before": 0, "bytes_after": 0,
             "archived_events": 0, "llm_call_ids": [],
         }
-        self._check_writable()
-        with _open_lock(self._compaction_lock_path) as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                report["status"] = "busy"
-                return report
-            try:
-                await self._compact_histories(report)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                report["status"] = f"error:{exc.__class__.__name__}"
+        if self._writing:
+            report["status"] = "busy"
+            return report
+        self._writing = True
+        try:
+            await self._compact_histories(report)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            report["status"] = f"error:{exc.__class__.__name__}"
+        finally:
+            self._writing = False
         if self._compact_payload_bytes() >= self.HISTORY_COMPACTION_TRIGGER * self.MAX_ACTIVE_STORE_BYTES:
             delay = min(
                 self.HISTORY_COMPACTION_BACKOFF_SECONDS * 2 ** self._history_compaction_failures,
@@ -754,22 +623,25 @@ Good summary
         if not plans:
             report["status"] = "rejected"
             return
-        with self._locked_store():
-            # The other process may have written while the model answered:
+        for _attempt in range(self.PROFILE_CONFLICT_ATTEMPTS):
+            # Another writer may have changed the profile while the model answered:
             # a history whose replaced events changed is left as it is, and so
             # is one where a record now points at a replaced event (a writer can
             # redirect a successor to an event without changing the event).
+            self._reload_if_changed()
             applied: dict[str, list[dict]] = {}
             archive_entries = []
+            rejected = 0
             linked_ids = self._linked_successors()
             for track_id, (old_timeline, new_timeline, archived) in plans.items():
                 current = (self.tracks.get(track_id) or {}).get("timeline") or []
                 replaced_ids = {row["id"] for entry in archived for row in entry["replaced"]}
                 if current[:len(old_timeline)] != old_timeline or linked_ids & replaced_ids:
-                    report["rejected_tracks"] += 1
+                    rejected += 1
                     continue
                 applied[track_id] = new_timeline + current[len(old_timeline):]
                 archive_entries.extend(archived)
+            report["rejected_tracks"] += rejected
             if not applied:
                 report["status"] = "rejected"
                 return
@@ -781,14 +653,18 @@ Good summary
             if bytes_after >= report["bytes_before"] or bytes_after > self.MAX_ACTIVE_STORE_BYTES:
                 report["status"] = "rejected"
                 return
-            self._append_history_archive(archive_entries)
-            previous_tracks = self.tracks
-            self.tracks = {track["id"]: track for track in new_tracks}
             try:
-                self._write_store()
-            except Exception:
-                self.tracks = previous_tracks
-                raise
+                self._store.save_profile(self._owner, {**self._stored_payload, "tracks": new_tracks},
+                                         self._version, compacted=archive_entries)
+            except ProfileConflict:
+                report["rejected_tracks"] -= rejected
+                continue
+            self._version = None
+            self._reload_if_changed()
+            break
+        else:
+            report["status"] = "conflict"
+            return
         report.update(
             status="compacted",
             compacted_tracks=len(applied),
@@ -947,18 +823,6 @@ Good summary
             raise ValueError("recent_changed")
         return old_timeline, new_timeline, archived
 
-    def _append_history_archive(self, entries: list[dict], *, topics=None) -> None:
-        """Persist originals before the active store can reference their archive IDs."""
-        path = self._archive_path
-        archive = json.loads(path.read_bytes()) if path.exists() else {"entries": []}
-        archive["entries"].extend(entries)
-        if topics:
-            stored = archive.setdefault("topics", {})
-            for key, topic in topics.items():
-                if stored.setdefault(key, topic) != topic:
-                    raise ValueError("archive ID collision")
-        self._replace_json(path, archive)
-
     def _read_topics(self, keys, index) -> dict:
         if not isinstance(keys, list) or any(not isinstance(key, str) for key in keys):
             raise ValueError("invalid archive selection")
@@ -966,9 +830,8 @@ Good summary
         keys = [key for key in dict.fromkeys(keys) if key in indexed][:TOPICS_PER_LOOKUP]
         if not keys:
             return {}
-        topics = json.loads(self._archive_path.read_bytes())["topics"]
-        chosen = {key: topics[key] for key in keys}
-        if any(topic_id(topic) != key or self._payload_bytes(topic) > TOPIC_BYTES
+        chosen = self._store.load_topics(self._owner, keys)
+        if set(chosen) != set(keys) or any(topic_id(topic) != key or self._payload_bytes(topic) > TOPIC_BYTES
                for key, topic in chosen.items()):
             raise ValueError("invalid archived topic")
         return chosen
@@ -1244,7 +1107,7 @@ Good summary
         )
         schema = self._QUERY_SELECTION_SCHEMA
         index = self._stored_payload.get("archive_topics", [])
-        snapshot = self._loaded_signature
+        snapshot = self._version
         if index:
             schema = {**schema, "properties": {
                 **schema["properties"], "archive_topic_ids": {"type": "array", "items": {"type": "string"}},
@@ -1281,14 +1144,14 @@ Good summary
         if index and selection.get("archive_topic_ids"):
             try:
                 self._reload_if_changed()
-                if self._loaded_signature == snapshot:
+                if self._version == snapshot:
                     archive = self._read_topics(selection["archive_topic_ids"], index)
                     if archive:
                         recalled, archive_call_id = await self._select_archived(question, user_id, archive)
                         if archive_call_id is not None:
                             auxiliary_call_ids += (archive_call_id,)
                         self._reload_if_changed()
-                        if self._loaded_signature != snapshot:
+                        if self._version != snapshot:
                             raise ValueError("profile changed during archive selection")
                         archived_provenance = []
                         context = self._render(selection, archived_provenance, archive=archive, recalled=recalled)
@@ -1329,7 +1192,7 @@ Good summary
                 sources = {f"db:{i}" for span in citations for i in span["source_ids"]}
                 if archive:
                     self._reload_if_changed()
-                    if self._loaded_signature != snapshot:
+                    if self._version != snapshot:
                         archive, recalled = {}, {}
                         provenance = []
                         context = self._render(selection, provenance)

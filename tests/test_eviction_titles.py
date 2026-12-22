@@ -7,6 +7,8 @@ import pytest
 from kinmem import WRITER, ModelReply
 from kinmem.profile_eviction import INDEX_BYTES, TITLE_CHARS, build_blocks, packed, plan_eviction
 
+from conftest import profile_store
+
 FILLER = "An earlier conversation about a past event. " * 88   # ~4 KB: one row per block
 
 
@@ -134,7 +136,7 @@ async def test_unusable_order_reply_falls_back_to_age_order_and_says_so():
 
 
 @pytest.mark.asyncio
-async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
+async def test_writer_update_that_evicts_reports_who_named_the_topics():
     """Through the synthesizer: the event names the model, the archive carries the model's titles."""
     from kinmem import QueryMemorySynthesizer
 
@@ -144,9 +146,8 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
     (records, _, _), _ = profile()
     records["core"] = {"id": "core", "subject": "Anna", "field": "name", "value": "Anna", "status": "current",
                        "dates": ["2026-01-01"], "source_ids": ["db:90"]}
-    path = tmp_path / "store.json"
-    path.write_text(json.dumps({"user_name": "Anna", "core_ids": ["core"], "records": list(records.values()),
-                                "tracks": []}, ensure_ascii=False))
+    profiles = profile_store({"user_name": "Anna", "core_ids": ["core"], "records": list(records.values()),
+                              "tracks": []})
 
     def writer(call):
         source = json.loads(call.prompt)["new_messages"][0]["id"]
@@ -162,10 +163,10 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
 
     events = []
     gateway = Writer(order_blocks, name_blocks)
-    synth = Small(str(path), gateway, events=lambda *a, **f: events.append((a, f)))
+    synth = Small(profiles, "u", gateway, events=lambda *a, **f: events.append((a, f)))
     messages = {"new_messages": [{"id": "db:100", "date": "2026-07-01", "role": "user", "evidence": True,
                                   "reply_to": None, "text": "I live in Leeds."}], "previous_messages": []}
-    proposal, payload, entries = await synth._prepare_profile_update("u", "tok", messages, {"db:100": "2026-07-01"})
+    payload, entries = await synth._prepare_profile_update("u", messages, {"db:100": "2026-07-01"})
     assert entries and payload["archive_topics"]
     assert all(t["title"].endswith("from the model") for t in payload["archive_topics"])
     titles_call, = [c for c in gateway.calls if c.purpose == "memory_profile_eviction_titles"]
@@ -176,11 +177,10 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
     assert fields["eviction_titled_by_code"] == 0 and fields["eviction_planned"] >= len(entries)
 
     # Persist the selected topic, then recover a specific card through a fresh reader.
-    with synth._locked_store():
-        synth._write_profile_update(proposal, payload, entries)
+    profiles.save_profile("u", payload, synth._version, topics=entries)
     key = payload["archive_topics"][0]["id"]
     card = entries[key]["records"][0]
-    assert card["id"] not in {row["id"] for row in json.loads(path.read_bytes())["records"]}
+    assert card["id"] not in {row["id"] for row in profiles.load_profile("u")[0]["records"]}
 
     class Reader:
         async def complete(self, call):
@@ -190,7 +190,7 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics(tmp_path):
             assert card in json.loads(call.prompt)["records"]
             return ModelReply(json.dumps({"record_ids": [card["id"]], "histories": []}))
 
-    result = await Small(str(path), Reader()).synthesize("Earlier episode?", "u")
+    result = await Small(profiles, "u", Reader()).synthesize("Earlier episode?", "u")
     assert result.path == "synthesized" and result.fallback_reason is None
     assert card["field"] in result.context
     assert any(span["source_ids"] == [int(card["source_ids"][0][3:])]

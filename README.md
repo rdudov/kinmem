@@ -41,10 +41,10 @@ responses and disposable storage. For a live endpoint see the [optional adapter]
 ## Read before a reply
 
 ```python
-from kinmem import QueryMemoryStores
+from kinmem import QueryMemoryStores, SQLiteProfileStore
 
-# Configure once using host-owned paths to initialized profiles.
-stores = QueryMemoryStores(gateway, user_store_paths=profile_paths)
+# Profiles live in your database, one per assistant and user. SQLite is the reference store.
+stores = QueryMemoryStores(gateway, SQLiteProfileStore(connection, assistant_id))
 
 async def recall(user_id, question, search_hits, report_fallback):
     profile = stores.for_user(user_id)
@@ -78,7 +78,8 @@ before budgeting for a deployment. The dataset is not included.
 
 ## What to expect from this alpha
 
-Kinmem uses local files, advisory locks and a host-managed queue. It fits apps that
+Kinmem keeps profiles in your database through a small storage protocol, beside a
+host-managed queue. It fits apps that
 already own chat history and want control over memory updates and provider choice.
 Profiles contain personal data in plain text. The package supplies no authentication,
 encryption, retention schedule or deletion workflow. Its API and storage format may

@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 import runpy
+import sqlite3
 
 import pytest
 
@@ -23,38 +24,85 @@ def test_sqlite_chat(host):
     asyncio.run(host["main"]())
 
 
+def records(log, uid="a"):
+    return log.profiles.load_profile(uid)[0]["records"]
+
+
+def queued(log):
+    return log.db.execute("SELECT COUNT(*), COALESCE(SUM(failures), 0) FROM batches").fetchone()
+
+
 @pytest.mark.asyncio
-async def test_profile_survives_queue_rollback(host, tmp_path):
-    """Simulate an interruption after JSON replacement and before SQL commit."""
+async def test_failure_between_profile_write_and_acknowledgment_leaves_neither(host):
+    """The profile change and the acknowledgment roll back together; the retry applies the edit once."""
     log = host["ChatLog"]()
-    gateway = host["FixtureGateway"]()
-    path = tmp_path / "store.json"
+    calls = []
+
+    class Gateway(host["FixtureGateway"]):
+        async def complete(self, call):
+            calls.append(call.purpose)
+            return await super().complete(call)
+
     first = log.append("a", "2026-01-01", "user", "I'm Mel.")
     log.append("a", "2026-01-01", "assistant", "Hello!")
     log.append("a", "2026-01-02", "user", "My play opens on June 2.")
-    host["create_profile"](path, first)
-    with pytest.raises(FileExistsError):
-        host["create_profile"](path, first)
-    store = QueryMemoryStores(gateway, user_store_paths={"a": str(path)}).writer_for_user("a")
+    host["create_profile"](log.profiles, "a", first)
+    with pytest.raises(sqlite3.IntegrityError):
+        host["create_profile"](log.profiles, "a", first)
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     rows = log.get_messages_without_aggregate("a")
     log.save_l1_batch("a", "Summary", rows, None, False, update_memory=True, previous_originals=[])
     finish = log.finish_query_memory_batch
 
-    def interrupt(*args, **kwargs):
+    def interrupt(user_id, batch, rows, publish):
         def interrupted_publish():
-            args[3]()
-            raise RuntimeError("Simulated rollback")
-        finish(*args[:3], interrupted_publish, **kwargs)
+            publish()
+            assert len(records(log)) == 2       # written, not yet committed
+            raise RuntimeError("Simulated crash before the acknowledgment")
+        return finish(user_id, batch, rows, interrupted_publish)
 
     log.finish_query_memory_batch = interrupt
     await store.update_from_compression("a", log)
-    published = path.read_bytes()
-    assert len(json.loads(published)["records"]) == 2
-    assert log.db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 1
+    assert [r["id"] for r in records(log)] == ["intro"]
+    assert tuple(queued(log)) == (1, 1)
     log.finish_query_memory_batch = finish
-    await store.update_from_compression("a", log)
-    assert log.db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 0
-    assert path.read_bytes() == published
+    with log.db:
+        log.db.execute("UPDATE batches SET retry_after=0")
+    for _ in range(2):      # the second call finds no head and changes nothing
+        await store.update_from_compression("a", log)
+    assert len(records(log)) == 2 and tuple(queued(log)) == (0, 0)
+    assert calls == ["memory_profile_update"] * 2
+    log.db.close()
+
+
+@pytest.mark.asyncio
+async def test_changed_source_row_is_prepared_again_from_the_log(host):
+    """A message edited while the writer runs is not published from its old text."""
+    log = host["ChatLog"]()
+    first = log.append("a", "2026-01-01", "user", "I'm Mel.")
+    log.append("a", "2026-01-01", "assistant", "Hello!")
+    edited = log.append("a", "2026-01-02", "user", "My play opens on June 2.")
+    host["create_profile"](log.profiles, "a", first)
+    log.save_l1_batch("a", "Summary", log.get_messages_without_aggregate("a"), None, False,
+                      update_memory=True, previous_originals=[])
+    seen = []
+
+    class Gateway:
+        async def complete(self, call):
+            message = json.loads(call.prompt)["new_messages"][2]
+            seen.append(message["text"])
+            if len(seen) == 1:
+                with log.db:
+                    log.db.execute("UPDATE messages SET content=? WHERE id=?",
+                                   ("My play opens on June 3.", edited["id"]))
+            return ModelReply(json.dumps({"edits": [{
+                "action": "add_record", "subject": "Mel", "field": "Opening night",
+                "text": message["text"], "sources": [message["id"]]}]}))
+
+    await QueryMemoryStores(Gateway(), log.profiles).for_user("a").update_from_compression("a", log)
+    assert seen == ["My play opens on June 2.", "My play opens on June 3."]
+    assert [r["value"] for r in records(log)][1:] == ["My play opens on June 3."]
+    assert tuple(queued(log)) == (0, 0)
     log.db.close()
 
 
@@ -81,7 +129,7 @@ def test_previews_redact_inline_image_and_bound_the_body(host):
 
 
 @pytest.mark.asyncio
-async def test_non_ascii_sources_round_trip_without_translation(host, tmp_path):
+async def test_non_ascii_sources_round_trip_without_translation(host):
     # Generate distinct scripts to verify that storage and rendering preserve Unicode.
     value = "".join(map(chr, [0x410, 0x451, 0x1F680, 0x4E00, 0x301]))
 
@@ -90,34 +138,43 @@ async def test_non_ascii_sources_round_trip_without_translation(host, tmp_path):
             assert value in call.prompt
             return ModelReply('{"record_ids":[],"histories":[]}')
 
-    path = tmp_path / "store.json"
-    host["create_profile"](path, {"content": value, "id": 1, "role": "user", "timestamp": "2026-02-01"})
-    store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
+    log = host["ChatLog"]()
+    host["create_profile"](log.profiles, "a", {"content": value, "id": 1, "role": "user", "timestamp": "2026-02-01"})
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     memory = await store.synthesize("What did I say?", "a")
     assert value in memory.context
     assert memory.provenance[0]["source_ids"] == [1]
+    log.db.close()
 
 
 @pytest.fixture
-def pending(host, tmp_path):
+def pending(host):
     """A confirmed introduction followed by one new exchange in the queue."""
     log = host["ChatLog"]()
-    path = tmp_path / "store.json"
     seed = log.append("a", "2026-04-01", "user", "I'm Mel.")
-    host["create_profile"](path, seed)
+    host["create_profile"](log.profiles, "a", seed)
     log.append("a", "2026-04-01", "assistant", "Hello!")
     log.append("a", "2026-04-02", "user", "My play opens on June 2.")
     log.save_l1_batch("a", "Summary", log.get_messages_without_aggregate("a"), None, False,
                       update_memory=True, previous_originals=[])
-    yield log, path
+    yield log
     log.db.close()
+
+
+def stored(log, uid="a"):
+    return log.profiles.load_profile(uid)[0]
+
+
+def replace_profile(log, payload, uid="a"):
+    with log.db:
+        log.db.execute("UPDATE kinmem_profiles SET profile=?, version=version+1 WHERE user_id=?",
+                       (json.dumps(payload), uid))
 
 
 @pytest.mark.asyncio
 async def test_profile_only_recall_needs_the_new_record(host, pending):
-    log, path = pending
-    paths = {"a": str(path)}
-    store = QueryMemoryStores(host["FixtureGateway"](), user_store_paths=paths).for_user("a")
+    log = pending
+    store = QueryMemoryStores(host["FixtureGateway"](), log.profiles).for_user("a")
     await store.update_from_compression("a", log)
 
     class Selector:
@@ -131,7 +188,7 @@ async def test_profile_only_recall_needs_the_new_record(host, pending):
             return ModelReply(json.dumps({"record_ids": [added["id"]] if self.select else [], "histories": []}))
 
     for select in (True, False):
-        fresh = QueryMemoryStores(Selector(select), user_store_paths=paths).for_user("a")
+        fresh = QueryMemoryStores(Selector(select), log.profiles).for_user("a")
         result = await fresh.synthesize("When is opening night?", "a")
         assert result.path == "synthesized" and "Mel" in result.context
         assert ("June 2" in result.context) == select
@@ -144,15 +201,14 @@ async def test_profile_only_recall_needs_the_new_record(host, pending):
 async def test_restore_and_change_archived_record(pending, fence):
     from kinmem.profile_eviction import topic_id
 
-    log, path = pending
+    log = pending
     topic = {"records": [{"id": "date", "subject": "Mel", "field": "Opening night",
                           "value": "May 10", "status": "current", "dates": ["2026-03-05"],
                           "source_ids": ["db:77"]}], "tracks": []}
     key = topic_id(topic)
-    payload = json.loads(path.read_bytes())
+    payload, version = log.profiles.load_profile("a")
     payload["archive_topics"] = [{"id": key, "title": "Play", "dates": ["2026-03-05"]}]
-    path.write_text(json.dumps(payload))
-    path.with_suffix(".archive.json").write_text(json.dumps({"topics": {key: topic}, "entries": []}))
+    log.profiles.save_profile("a", payload, version, topics={key: topic})
 
     class Gateway:
         async def complete(self, call):
@@ -168,9 +224,9 @@ async def test_restore_and_change_archived_record(pending, fence):
             content = json.dumps(reply)
             return ModelReply(f"{fence}\r\n{content}\r\n```" if fence else content)
 
-    store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     await store.update_from_compression("a", log)
-    updated = json.loads(path.read_bytes())
+    updated = stored(log)
     assert updated["archive_topics"] == []
     active, = [r for r in updated["records"] if r["id"] == "date"]
     old, = [r for r in updated["records"] if r.get("superseded_by") == "date"]
@@ -184,10 +240,10 @@ async def test_restore_and_change_archived_record(pending, fence):
                                   'prefix {"archive_topic_ids":[]}', '```json\n{"archive_topic_ids":[]}',
                                   '```json\n{"archive_topic_ids":[]}\n```\ntrailing text'])
 async def test_invalid_archive_lookup_defers_without_calling_writer(pending, caplog, reply):
-    log, path = pending
-    payload = json.loads(path.read_bytes())
+    log = pending
+    payload = stored(log)
     payload["archive_topics"] = [{"id": "topic", "title": "Play"}]
-    path.write_text(json.dumps(payload))
+    replace_profile(log, payload)
     calls = []
 
     class Gateway:
@@ -195,7 +251,7 @@ async def test_invalid_archive_lookup_defers_without_calling_writer(pending, cap
             calls.append(call.purpose)
             return ModelReply(reply)
 
-    store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     for n in range(4):
         log.db.execute("UPDATE batches SET retry_after=0")
         await store.update_from_compression("a", log)
@@ -203,13 +259,13 @@ async def test_invalid_archive_lookup_defers_without_calling_writer(pending, cap
         assert log.next_query_memory_batch("a") is None
     assert calls == ["memory_archive_lookup"] * 4
     assert "rejected" not in caplog.text and "count_failure=True" in caplog.text
-    assert json.loads(path.read_bytes()) == payload
+    assert stored(log) == payload
 
 
 @pytest.mark.asyncio
 async def test_capacity_stall_is_visible_and_retry_does_not_repeat_model_calls(host, pending):
-    log, path = pending
-    snapshot = path.read_bytes()
+    log = pending
+    snapshot = stored(log)
     events, calls = [], []
 
     class Gateway(host["FixtureGateway"]):
@@ -217,14 +273,14 @@ async def test_capacity_stall_is_visible_and_retry_does_not_repeat_model_calls(h
             calls.append(call.purpose)
             return await super().complete(call)
 
-    store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)},
+    store = QueryMemoryStores(Gateway(), log.profiles,
                               events=lambda *a, **k: events.append((a, k))).for_user("a")
-    store.MAX_ACTIVE_STORE_BYTES = len(snapshot) + 60
+    store.MAX_ACTIVE_STORE_BYTES = store._active_bytes(snapshot) + 60
     for _ in range(2):
         log.db.execute("UPDATE batches SET retry_after=0")
         await store.update_from_compression("a", log)
         assert log.db.execute("SELECT failures FROM batches").fetchone()[0] == 0
-        assert path.read_bytes() == snapshot
+        assert stored(log) == snapshot
     assert calls == ["memory_profile_update"]
     assert events == [(("memory.profile", "deferred"), {
         "reason": "profile capacity", "batch_id": 1, "limit_bytes": store.MAX_ACTIVE_STORE_BYTES,
@@ -232,31 +288,8 @@ async def test_capacity_stall_is_visible_and_retry_does_not_repeat_model_calls(h
 
 
 @pytest.mark.asyncio
-async def test_new_profile_and_locks_are_private(host, tmp_path):
-    import os
-    from stat import S_IMODE
-
-    log = host["ChatLog"]()
-    path = tmp_path / "store.json"
-    old = os.umask(0)
-    try:
-        host["create_profile"](path, log.append("u", "2026-01-01", "user", "My name is Mel."))
-        store = QueryMemoryStores(host["FixtureGateway"](), user_store_paths={"u": str(path)}).for_user("u")
-        await store.update_from_compression("u", log)
-        await store.compact_histories()
-        with store._locked_store():
-            pass
-    finally:
-        os.umask(old)
-        log.db.close()
-    assert len(list(tmp_path.glob("*.lock"))) == 3
-    for item in tmp_path.iterdir():
-        assert S_IMODE(item.stat().st_mode) == 0o600
-
-
-@pytest.mark.asyncio
 async def test_context_only_survives_summary_search_and_deduplication(host, pending):
-    log, path = pending
+    log = pending
     log.db.execute("UPDATE messages SET memory_context_only=1 WHERE id=3")
     row, = log.search("a", "play")
     calls = {}
@@ -272,7 +305,7 @@ async def test_context_only_survives_summary_search_and_deduplication(host, pend
     prepared = compressor._format_messages_for_compression(log.rows("SELECT * FROM messages ORDER BY id"))
     assert "User: I'm Mel." in prepared and "Assistant: Hello!" in prepared
     assert "Context only (unattributed): My play opens" in prepared
-    store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     hits = [dict(row, id=10), dict(row, id=9, memory_context_only=False)]
     await store.synthesize("When?", "a", raw_fragments=hits,
                            recent_fragments=[dict(hits[0], memory_context_only=False)])
@@ -291,22 +324,23 @@ async def test_context_only_survives_summary_search_and_deduplication(host, pend
     '{"edits":[]} Done.',
 ])
 async def test_invalid_writer_replies_do_not_acknowledge_the_batch(pending, reply):
-    log, path = pending
-    before = path.read_bytes()
+    log = pending
+    before = stored(log)
 
     class Gateway:
         async def complete(self, call):
             assert call.purpose == "memory_profile_update"
             return ModelReply(reply)
 
-    store = QueryMemoryStores(Gateway(), user_store_paths={"a": str(path)}).for_user("a")
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     await store.update_from_compression("a", log)
     assert log.db.execute("SELECT failures FROM batches").fetchone()[0] == 1
-    assert before == path.read_bytes()
+    assert before == stored(log)
 
 
-def test_seed_rejects_context_only_user_message(host, tmp_path):
-    path = tmp_path / "store.json"
+def test_seed_rejects_context_only_user_message(host):
+    log = host["ChatLog"]()
     with pytest.raises(ValueError):
-        host["create_profile"](path, {"role": "user", "memory_context_only": True})
-    assert not path.exists()
+        host["create_profile"](log.profiles, "a", {"role": "user", "memory_context_only": True})
+    assert log.profiles.load_profile("a") is None
+    log.db.close()

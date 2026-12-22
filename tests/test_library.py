@@ -15,6 +15,8 @@ from kinmem import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, ContextCompr
                               QueryMemoryStores, QueryMemorySynthesizer, WindowSettings)
 from kinmem.window import filter_history_by_limits
 
+from conftest import profile_store
+
 SRC = Path(kinmem.__file__).parent
 
 
@@ -30,9 +32,8 @@ class Gateway:
         return ModelReply(reply() if callable(reply) else reply, len(self.calls))
 
 
-def store(tmp_path, **extra):
-    path = tmp_path / "store.json"
-    path.write_text(json.dumps({
+def store(**extra):
+    return profile_store({
         "core_ids": ["core"],
         "records": [
             {"id": "core", "subject": "Anna", "field": "name", "value": "Anna", "status": "current",
@@ -43,8 +44,7 @@ def store(tmp_path, **extra):
         "tracks": [{"id": "t1", "title": "Boat repairs", "state": "active", "aliases": [], "timeline": [
             {"id": "t1-e1", "date": "2026-01-03", "event": "Bought paint.", "source_ids": ["db:3"]}]}],
         **extra,
-    }, ensure_ascii=False))
-    return path
+    })
 
 
 def test_no_host_imports_and_no_environment_reads():
@@ -61,11 +61,11 @@ def test_no_host_imports_and_no_environment_reads():
 
 
 @pytest.mark.asyncio
-async def test_reader_with_the_contract_gateway(tmp_path):
+async def test_reader_with_the_contract_gateway():
     selection = json.dumps({"record_ids": ["r2"], "histories": [{"track_id": "t1", "event_ids": ["t1-e1"]}]})
     gateway = Gateway({"memory_query_select": selection, "memory_raw_compact": "The cat was ill (db:7)."})
     events = []
-    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway,
+    synth = QueryMemorySynthesizer(store(), "u", gateway,
                                    today=lambda: date(2030, 5, 6), events=lambda *a, **k: events.append(a))
     hit = {"id": 7, "timestamp": "2026-01-05T10:00:00", "role": "user", "content": "the cat was ill",
            "full_content": "the cat was ill for a week"}
@@ -82,11 +82,11 @@ async def test_reader_with_the_contract_gateway(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reader_failures_follow_the_table(tmp_path):
-    synth = QueryMemorySynthesizer(str(store(tmp_path)), Gateway({}))
+async def test_reader_failures_follow_the_table():
+    synth = QueryMemorySynthesizer(store(), "u", Gateway({}))
     assert (await synth.synthesize("?", "u")).path == "raw"       # empty selector reply
     gateway = Gateway({"memory_query_select": '{"record_ids":[],"histories":[]}', "memory_raw_compact": ""})
-    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway)
+    synth = QueryMemorySynthesizer(store(), "u", gateway)
     hit = {"id": 7, "timestamp": "2026-01-05", "role": "user", "content": "x", "full_content": "x"}
     result = await synth.synthesize("?", "u", raw_fragments=[hit], recent_fragments=[])
     assert result.fallback_reason == "raw_compaction:ValueError"
@@ -95,7 +95,7 @@ async def test_reader_failures_follow_the_table(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("select", [True, False])
-async def test_writer_with_and_without_row_selection(tmp_path, select):
+async def test_writer_with_and_without_row_selection(select):
     def writer_reply():
         request = json.loads(gateway.calls[-1].prompt)
         assert list(request)[0] == "memory_store"          # the profile first: shared cache prefix
@@ -105,24 +105,23 @@ async def test_writer_with_and_without_row_selection(tmp_path, select):
                                       "sources": [source]}]}, ensure_ascii=False)
 
     gateway = Gateway({"memory_profile_select": '{"rows": ["T1"]}', "memory_profile_update": writer_reply})
-    synth = QueryMemorySynthesizer(str(store(tmp_path)), gateway, settings=MemorySettings(profile_row_selection=select))
+    synth = QueryMemorySynthesizer(store(), "u", gateway, settings=MemorySettings(profile_row_selection=select))
     messages = {"new_messages": [{"id": "db:100", "date": "2026-02-01", "role": "user", "evidence": True,
                                   "reply_to": None, "text": "Painted the boat."}], "previous_messages": []}
-    (records, tracks, _), payload, entries = await synth._prepare_profile_update(
-        "u", "tok", messages, {"db:100": "2026-02-01"})
-    assert tracks["t1"]["timeline"][-1]["event"] == "Painted the boat."
+    payload, entries = await synth._prepare_profile_update("u", messages, {"db:100": "2026-02-01"})
+    track, = [t for t in payload["tracks"] if t["id"] == "t1"]
+    assert track["timeline"][-1]["event"] == "Painted the boat."
     assert [c.purpose for c in gateway.calls] == (["memory_profile_select"] if select else []) + ["memory_profile_update"]
     assert all(c.model_class == WRITER for c in gateway.calls)
     writer = gateway.calls[-1]
     assert (writer.max_tokens, writer.timeout, writer.temperature, writer.json_schema) == (12_000, 120, 0.0, None)
-    assert payload["last_l1_memory_batch"] == "tok" and entries == {}
+    assert entries == {}
 
 
-def test_stores_keep_users_apart(tmp_path):
-    path = store(tmp_path)
-    stores = QueryMemoryStores(Gateway({}), user_store_paths={"a": str(path), "b": str(path)})
-    assert stores.for_user("a") is not None and stores.for_user("b") is None
-    assert stores.writer_for_user("a").settings == MemorySettings()
+def test_stores_keep_users_apart():
+    stores = QueryMemoryStores(Gateway({}), store())
+    assert stores.for_user("u") is not None and stores.for_user("b") is None
+    assert stores.for_user("u").settings == MemorySettings()
 
 
 @pytest.mark.asyncio

@@ -6,8 +6,10 @@ import pytest
 
 from kinmem import ModelReply, QueryMemoryStores
 
+from conftest import profile_store
 
-def write_profile(path, successor):
+
+def profile(successor):
     record = {"subject": "User", "field": "location", "value": "Leeds", "status": "current",
               "dates": ["2026-01-01"], "source_ids": ["db:1"]}
     records = [{**record, "id": "core"}, {**record, "id": "h", "status": "historical",
@@ -17,17 +19,21 @@ def write_profile(path, successor):
     timeline = [{"id": f"t-e{i}", "date": f"2026-01-{i + 1:02d}", "source_ids": [f"db:{i + 10}"],
                  "event": f"The user walked the long riverside path in Leeds, outing number {i}."}
                 for i in range(24)]
-    path.write_text(json.dumps({"core_ids": ["core"], "records": records,
-                                "tracks": [{"id": "t", "title": "Home", "timeline": timeline}]}))
+    return {"core_ids": ["core"], "records": records,
+            "tracks": [{"id": "t", "title": "Home", "timeline": timeline}]}
+
+
+def rewrite(profiles, payload):
+    """Another writer replaces the profile."""
+    profiles.save_profile("u", payload, profiles.load_profile("u")[1])
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("redirect", [False, True])
-async def test_compaction_keeps_events_that_became_successors_meanwhile(tmp_path, redirect):
-    path = tmp_path / "store.json"
-    write_profile(path, "r")
-    store = QueryMemoryStores(None, user_store_paths={"u": str(path)}).for_user("u")
-    store.MAX_ACTIVE_STORE_BYTES = len(path.read_bytes())
+async def test_compaction_keeps_events_that_became_successors_meanwhile(redirect):
+    profiles = profile_store(profile("r"))
+    store = QueryMemoryStores(None, profiles).for_user("u")
+    store.MAX_ACTIVE_STORE_BYTES = store._active_bytes(profile("r"))
 
     class Gateway:
         async def complete(self, call):
@@ -35,7 +41,7 @@ async def test_compaction_keeps_events_that_became_successors_meanwhile(tmp_path
             if redirect:
                 # A writer removes record r and points its predecessor at an
                 # unchanged event that this compaction is about to replace.
-                write_profile(path, "t-e0")
+                rewrite(profiles, profile("t-e0"))
             chunks = json.loads(call.prompt)["chunks"]
             return ModelReply(json.dumps({"summaries": [
                 {"chunk": chunk["chunk"], "text": "The user often walked by the river."} for chunk in chunks
@@ -43,7 +49,7 @@ async def test_compaction_keeps_events_that_became_successors_meanwhile(tmp_path
 
     store.gateway = Gateway()
     report = await store.compact_histories()
-    stored = json.loads(path.read_bytes())
+    stored = profiles.load_profile("u")[0]
     event_ids = {event["id"] for event in stored["tracks"][0]["timeline"]}
     successor = {row["id"]: row for row in stored["records"]}["h"]["superseded_by"]
     assert successor in event_ids or successor in {row["id"] for row in stored["records"]}

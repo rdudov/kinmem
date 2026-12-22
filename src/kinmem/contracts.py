@@ -1,4 +1,4 @@
-"""What the memory library needs from its host: models, the conversation log, settings, time.
+"""What the memory library needs from its host: models, the conversation log, profile storage, settings, time.
 
 Nothing here reads the host's environment. The host builds these objects and passes them in.
 """
@@ -63,13 +63,18 @@ class ModelGateway(Protocol):
 # ---------------------------------------------------------------------------
 
 class BatchQueue(Protocol):
-    """Queue of committed L1 batches waiting for the profile writer."""
+    """Queue of committed L1 batches waiting for the profile writer.
 
-    def next_query_memory_batch(self, user_id: str, *, published_token: str | None = None):
-        """Return (batch, {"new": rows, "previous": rows}) for the FIFO head only.
+    A batch holds the IDs of its `new` and `previous` messages, not copies. Rows are read
+    from the log when the batch is processed.
+    """
 
-        Return None while it is deferred. A matching published_token permits
-        acknowledgment of an already published head without replaying its edits.
+    def next_query_memory_batch(self, user_id: str):
+        """Return (batch, {"new": rows, "previous": rows}) for the ready FIFO head, or None.
+
+        The batch carries `id` and a stable unique `token`. Rows are read from the log now,
+        in queued order, with `id`, `timestamp`, `role`, `content`, `memory_context_only` and
+        `reply_to`; a deleted message is None. Return None while the head is deferred.
         """
 
     def defer_query_memory_batch(self, user_id: str, token: str, *, count_failure: bool = True) -> None:
@@ -78,9 +83,14 @@ class BatchQueue(Protocol):
         Count a failure only when count_failure is true.
         """
 
-    def finish_query_memory_batch(self, user_id: str, batch, rows, publish: Callable[[], None], *,
-                                  published_token: str | None = None) -> None:
-        """Run `publish` and drop the batch in one transaction, if it is still the head."""
+    def finish_query_memory_batch(self, user_id: str, batch, rows, publish: Callable[[], None]) -> bool:
+        """In one transaction: check, publish, drop the batch.
+
+        Proceed only if `batch` is still the head and reading its rows again gives exactly
+        `rows`; otherwise write nothing and return False. Then run `publish`, which writes the
+        profile through the ProfileStore on the same transaction, delete the batch, commit and
+        return True. If `publish` raises, roll back and let the exception propagate.
+        """
 
 
 class ConversationLog(BatchQueue, Protocol):
@@ -98,8 +108,43 @@ class ConversationLog(BatchQueue, Protocol):
                       update_memory: bool, previous_originals: list[dict]) -> Optional[int]:
         """Atomically store the summary, mark its originals and queue any requested update.
 
+        The queued batch keeps the IDs of new_messages and previous_originals.
         Roll back if another worker has already aggregated any new message.
         """
+
+
+# ---------------------------------------------------------------------------
+# Profiles (host storage)
+# ---------------------------------------------------------------------------
+
+class ProfileConflict(Exception):
+    """The stored profile changed since it was loaded. The library prepares the update again."""
+
+
+class ProfileStore(Protocol):
+    """Profiles and their archive for one assistant. A profile is keyed by (assistant_id, user_id).
+
+    Profiles, archived topics and compacted events are JSON objects. A write runs inside
+    the host transaction that is open on the store's connection, if any, and is atomic on
+    its own otherwise. `kinmem.SQLiteProfileStore` is the reference implementation.
+    """
+
+    assistant_id: str
+
+    def load_profile(self, user_id: str) -> Optional[tuple[dict, int]]:
+        """Return (profile, version), or None if the user has no profile."""
+
+    def save_profile(self, user_id: str, profile: dict, version: int, *, topics: dict[str, dict] | None = None,
+                     compacted: list[dict] | None = None) -> None:
+        """Replace the profile if its version is still `version` and increase the version.
+
+        Otherwise raise ProfileConflict and write nothing. In the same write add the new
+        archive `topics` (topic ID -> topic) and append the `compacted` events. A topic ID
+        that already holds a different topic raises ValueError.
+        """
+
+    def load_topics(self, user_id: str, topic_ids: list[str]) -> dict[str, dict]:
+        """Return the user's archived topics with these IDs. Missing IDs are left out."""
 
 
 class ContextSource(Protocol):

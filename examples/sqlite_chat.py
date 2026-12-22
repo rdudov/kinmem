@@ -1,4 +1,7 @@
-"""Offline demo of the write and read paths. Single process, one assistant, test data only."""
+"""Offline demo of the write and read paths. Single process, one assistant, test data only.
+
+The log, the batch queue and the profiles share one SQLite database (a file or ":memory:").
+"""
 
 import asyncio
 import hashlib
@@ -8,23 +11,25 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from kinmem import ContextCompressor, ModelReply, QueryMemoryStores
+from kinmem import ContextCompressor, ModelReply, QueryMemoryStores, SQLiteProfileStore
 from quickstart import create_profile
 
 
 class ChatLog:
     assistant_id = "demo"
 
-    def __init__(self):
-        self.db = sqlite3.connect(":memory:")
+    def __init__(self, database=":memory:"):
+        self.db = sqlite3.connect(database)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
-            CREATE TABLE messages(id INTEGER PRIMARY KEY, uid, timestamp, role, content,
-                                  memory_context_only DEFAULT 0, reply_to, aggregate_id);
-            CREATE TABLE summaries(id INTEGER PRIMARY KEY, uid, content, messages_count);
-            CREATE TABLE batches(id INTEGER PRIMARY KEY, uid, token UNIQUE, payload,
-                                 failures DEFAULT 0, retry_after DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, uid, timestamp, role, content,
+                                                memory_context_only DEFAULT 0, reply_to, aggregate_id);
+            CREATE TABLE IF NOT EXISTS summaries(id INTEGER PRIMARY KEY, uid, content, messages_count);
+            CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY, uid, token UNIQUE, sources,
+                                               failures DEFAULT 0, retry_after DEFAULT 0);
         """)
+        # Profiles join the queue's transactions on this connection.
+        self.profiles = SQLiteProfileStore(self.db, self.assistant_id)
 
     def rows(self, sql, *args):
         return [dict(row) for row in self.db.execute(sql, args)]
@@ -70,32 +75,44 @@ class ChatLog:
                 if changed.rowcount != 1:
                     raise RuntimeError("Stale batch")
             if update_memory:
-                payload = json.dumps({"new": new_messages, "previous": previous_originals})
-                self.db.execute("INSERT INTO batches(uid,token,payload) VALUES (?,?,?)",
-                                (user_id, uuid4().hex, payload))
+                # Message IDs only: the batch reads its rows from the log when processed.
+                sources = json.dumps({"new": [row["id"] for row in new_messages],
+                                      "previous": [row["id"] for row in previous_originals]})
+                self.db.execute("INSERT INTO batches(uid,token,sources) VALUES (?,?,?)",
+                                (user_id, uuid4().hex, sources))
             return key
 
-    def next_query_memory_batch(self, user_id, *, published_token=None):
+    def batch_rows(self, batch):
+        ids = json.loads(batch["sources"])
+        sequence = ids["previous"] + ids["new"]
+        found = {}
+        for start in range(0, len(sequence), 500):   # stay below SQLite's variable limit
+            chunk = sequence[start:start + 500]
+            found.update((row["id"], row) for row in self.rows(
+                f"SELECT id,timestamp,role,content,memory_context_only,reply_to FROM messages "
+                f"WHERE uid=? AND id IN ({','.join('?' * len(chunk))})", batch["uid"], *chunk))
+        return {key: [found.get(message_id) for message_id in group] for key, group in ids.items()}
+
+    def next_query_memory_batch(self, user_id):
         rows = self.rows("SELECT *,retry_after<=strftime('%s','now')+0 AS ready FROM batches "
                          "WHERE uid=? ORDER BY id LIMIT 1", user_id)
-        if rows and (rows[0]["ready"] or rows[0]["token"] == published_token):
-            return rows[0], json.loads(rows[0]["payload"])
+        if rows and rows[0]["ready"]:
+            return rows[0], self.batch_rows(rows[0])
 
     def defer_query_memory_batch(self, user_id, token, *, count_failure=True):
         with self.db:
             self.db.execute("UPDATE batches SET retry_after=strftime('%s','now')+300, "
                             "failures=failures+? WHERE uid=? AND token=?", (count_failure, user_id, token))
 
-    def finish_query_memory_batch(self, user_id, batch, rows, publish, *, published_token=None):
+    def finish_query_memory_batch(self, user_id, batch, rows, publish):
         with self.db:
-            deleted = self.db.execute("DELETE FROM batches WHERE uid=? AND token=? AND id="
-                                      "(SELECT min(id) FROM batches WHERE uid=?)",
-                                      (user_id, batch["token"], user_id))
-            if deleted.rowcount != 1:
-                raise RuntimeError("Stale queue head")
-            # A crash after file replacement can leave the queue head in SQLite.
-            # The library checks the profile's batch token before publishing again.
-            publish()
+            self.db.execute("BEGIN IMMEDIATE")
+            head = self.rows("SELECT * FROM batches WHERE uid=? ORDER BY id LIMIT 1", user_id)
+            if not head or head[0]["token"] != batch["token"] or self.batch_rows(head[0]) != rows:
+                return False
+            publish()   # writes the profile in this transaction
+            self.db.execute("DELETE FROM batches WHERE id=?", (batch["id"],))
+        return True
 
 
 class FixtureGateway:
@@ -122,13 +139,13 @@ class FixtureGateway:
 
 
 async def main():
-    log, gateway = ChatLog(), FixtureGateway()
     with TemporaryDirectory() as folder:
+        database = Path(folder) / "chat.sqlite3"
+        log, gateway = ChatLog(database), FixtureGateway()
         uid = "u1"
-        path = Path(folder) / "private" / "profile.json"
         first = log.append(uid, "2026-04-01", "user", "I'm Mel.")
-        create_profile(path, first)
-        stores = QueryMemoryStores(gateway, user_store_paths={uid: str(path)})
+        create_profile(log.profiles, uid, first)
+        stores = QueryMemoryStores(gateway, log.profiles)
         compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores)
         history = [first]
         for n in range(1, 21):
@@ -141,7 +158,7 @@ async def main():
         # Process one eligible prefix. In a chat service schedule this after every completed turn.
         await compressor.compress_context_background(uid, history)
         print("Summary:", log.get_latest_l1_aggregate(uid)["content"])
-        assert len(json.loads(path.read_text())["records"]) == 2
+        assert len(log.profiles.load_profile(uid)[0]["records"]) == 2
         assert log.next_query_memory_batch(uid) is None
         log.append("u2", "2026-04-21", "user", "My play opens tomorrow.")
         hits = log.search(uid, "play")
@@ -149,14 +166,16 @@ async def main():
         assert hits[0]["id"] == history[2]["id"]
         combined = await stores.for_user(uid).synthesize("When is opening night?", uid, raw_fragments=hits)
         assert f"(db:{history[2]['id']})" in combined.context and "tomorrow" not in combined.context
-        # Reopen the profile and withhold the search hits. Only the saved card can supply the date.
-        reopened = QueryMemoryStores(FixtureGateway(), user_store_paths={uid: str(path)})
+        log.db.close()
+        # Reopen the database and withhold the search hits. Only the saved card can supply the date.
+        log = ChatLog(database)
+        reopened = QueryMemoryStores(FixtureGateway(), log.profiles)
         result = await reopened.for_user(uid).synthesize("When is opening night?", uid)
         print(result.context)
         assert "June 2" in result.context and "tomorrow" not in result.context
         assert any(span["kind"] == "curated" and span["source_ids"] == [history[2]["id"]]
                    and "June 2" in result.context[span["start"]:span["end"]] for span in result.provenance)
-    log.db.close()
+        log.db.close()
 
 
 if __name__ == "__main__":

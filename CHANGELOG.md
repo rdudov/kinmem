@@ -7,6 +7,38 @@ every breaking change is listed here.
 
 ### Breaking
 
+- Profiles live in a database instead of files. The host implements the new
+  `ProfileStore` protocol (load a profile with its version, save it only if the
+  version is unchanged, read archived topics), addressed by assistant and user ID.
+  `SQLiteProfileStore` is a reference on the standard library's `sqlite3` and needs
+  SQLite 3.26 or later. The file backend is gone: profile and archive files, lock
+  files, `fcntl`, atomic file replacement and the path registry with its file
+  identity checks. Kinmem no longer needs a POSIX filesystem.
+  - `QueryMemoryStores(gateway, user_store_paths=..., shared_store_path=...)` is now
+    `QueryMemoryStores(gateway, store)`. Move each `profile.json` into the store
+    (`SQLiteProfileStore.create_profile`) and the topics of `profile.archive.json`
+    into it with `save_profile(..., topics=...)`.
+  - `QueryMemorySynthesizer(store_path, gateway)` is now
+    `QueryMemorySynthesizer(store, user_id, gateway)`.
+  - `writer_for_user`, `enabled_for` and `has_any_store` are removed. Use
+    `for_user(user_id)`, which returns None when the user has no usable profile.
+  - The read-only shared profile (`shared_store_path`) is removed. It was a
+    fallback that any account without its own profile could read, including one
+    whose profile failed to load, and the documentation already advised against
+    it. A profile now belongs to exactly one assistant and user.
+- The batch queue keeps message IDs, not copies of messages.
+  `next_query_memory_batch(user_id)` reads the `new` and `previous` rows from the
+  log when it returns the head. `finish_query_memory_batch(user_id, batch, rows,
+  publish)` returns False without writing when the head moved or its rows changed,
+  and otherwise runs `publish` in the transaction that drops the batch. The
+  `published_token` arguments are removed: the profile and the acknowledgment
+  commit together, so a retry cannot repeat an edit. Profiles no longer get
+  `last_l1_memory_batch`; an existing key is kept but unused.
+- A profile write that loses to another writer (`ProfileConflict`) prepares the
+  batch again on the fresh profile instead of counting a failure. Compaction and
+  updates of one handle no longer overlap, and writes from other processes are
+  caught by the version check.
+
 - One configuration. The defaults are now the measured route, and the switches
   between routes are gone:
   - `ContextCompressor(deepseek_l1=...)` and

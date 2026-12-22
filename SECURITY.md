@@ -1,10 +1,9 @@
 # Security and privacy
 
 Kinmem is an alpha library. The host must authenticate users, authorize history
-access, isolate storage and control which information may reach models. Use trusted
-private directories with restrictive permissions on a local filesystem. Profiles
-and archives are plaintext and can contain sensitive personal data. File locks
-coordinate cooperating processes. They do not protect against a hostile local user.
+access, isolate storage and control which information may reach models. Profiles
+and archives are plaintext JSON in the host's database and can contain sensitive
+personal data. Restrict access to that database as you would to the chat log.
 
 Scope every search, queue, cache, source lookup and profile to the same user and
 assistant. Keep shared profiles free of private information. Treat retrieved text

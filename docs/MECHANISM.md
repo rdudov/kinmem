@@ -76,7 +76,7 @@ passed as `events=` receives `("memory.profile", "deferred")` with `batch_id`,
 `limit_bytes` and `reason`. The host is asked to defer without counting a failed
 attempt in both cases.
 
-- `profile capacity` means the update could not fit. The same store instance
+- `profile capacity` means the update could not fit. The same profile handle
   skips further model calls for this batch while its profile snapshot is unchanged.
   Check the protected records and compaction status on a copy. Preserve the queue,
   profile, archive and originals together. Resume after an authorized change

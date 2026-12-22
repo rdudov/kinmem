@@ -2,19 +2,20 @@
 
 Install from source with `python -m pip install .` or install the wheel with
 `python -m pip install /path/to/kinmem-0.1.0a1-py3-none-any.whl`. Python 3.11+
-and a local POSIX filesystem with advisory locking and atomic replacement are required.
+is required. Profiles are stored in the host's database; the bundled
+`SQLiteProfileStore` needs SQLite 3.26 or later.
 The examples ship in the source archive. The wheel contains the library and handle
 vocabulary.
 
 ## 1. Bind authenticated users to profiles
 
-Start with [quickstart.py](../examples/quickstart.py). The host supplies a private
-directory and one confirmed, dated introduction from the user's own log.
-`create_profile` in the example writes a new file exclusively. Use a short, verified
+Start with [quickstart.py](../examples/quickstart.py). The host supplies a profile
+store and one confirmed, dated introduction from the user's own log.
+`create_profile` in the example stores a first profile and never replaces one. Use a short, verified
 fact the user has chosen to share. If you have none, keep using ordinary history
 until one is available. There is no automatic backfill of earlier messages.
 
-A minimal file looks like this:
+A minimal profile looks like this:
 
 ```json
 {
@@ -42,25 +43,25 @@ requires a nonempty profile with at least one matching core ID. Verify all dates
 and sources before binding a profile. A missing date or source list can pass the
 loader and cause a `raw` fallback on every read. Each track stores
 an ID, title, state and a timeline of dated events. The writer also maintains
-`row_handles` for model requests, `archive_topics` for older material and
-`last_l1_memory_batch` for retries. The alpha format is unversioned. Back up profiles,
+`row_handles` for model requests and `archive_topics` for older material.
+The alpha format is unversioned. Back up profiles,
 archives, logs and queue state together. Test upgrades on copies.
 
-Use `QueryMemoryStores(gateway, user_store_paths=paths)`. Supply a dictionary of
-trusted **string** account IDs to absolute paths. Create separate registries for
-different assistants. Give every account a dedicated directory and never construct
-paths from free-form input. For `profile.json` the archive is `profile.archive.json`
-and the three locks end in `.lock`, `.update.lock` and `.compaction.lock`.
+Use `QueryMemoryStores(gateway, store)`. A store implements `ProfileStore` from
+[contracts.py](../src/kinmem/contracts.py) for one assistant: a profile is keyed by
+(assistant ID, user ID), and its archived topics and compacted events are kept under
+the same key. `SQLiteProfileStore(connection, assistant_id)` is the reference; its
+schema is in [sqlite_store.py](../src/kinmem/sqlite_store.py). Another database
+implements the same three methods: load with a version, save only if the version is
+unchanged, and read archived topics.
 
-- The registry checks paths and existing file identities at construction. Keep
-  directories stable and inaccessible to other users. A repeated private profile
-  keeps its first binding. Overlaps involving sidecars can disable both stores.
-- Leave `shared_store_path` unset. An explicit shared store is a read-only
-  fallback for **any** account without an available private store, even one whose
-  profile failed to load. It must contain only universally readable information.
-- Check `writer_for_user(uid)` to confirm a private binding. A failed load can
-  disable the binding. Bound stores reject a different caller ID with
-  `PermissionError`. The standalone `QueryMemorySynthesizer` has no account registry.
+- Keep profiles in the database that holds the log and the queue, and give the store
+  the log's connection. The profile write and the batch acknowledgment then share
+  one transaction (section 4).
+- `for_user(uid)` returns the handle for a trusted **string** account ID, or None when
+  the user has no profile or it fails to load. No other profile is ever substituted.
+  A handle rejects a different caller ID with `PermissionError`, and its writer rejects
+  a log of another assistant.
 - Kinmem trusts the host's authentication, search, source IDs, event handlers and
   model gateway. See [security considerations](../SECURITY.md).
 
@@ -119,14 +120,14 @@ Search hits are never appended automatically on a `raw` result. The host can
 continue with its own recent window and any returned corrections. Use a host
 deadline around `synthesize` (for example `asyncio.timeout`) in addition to
 individual provider timeouts. The library sets no end-to-end read deadline.
-Check `fallback_reason` for failed archive or raw-note steps. File and permission
+Check `fallback_reason` for failed archive or raw-note steps. Storage and permission
 errors can propagate. Never substitute someone else's profile after an error.
 
 ## 4. Write after committing messages
 
 Use the [SQLite example](../examples/sqlite_chat.py) as a single-process reference
-for the [host protocols](../src/kinmem/contracts.py). It uses an in-memory database
-so that rerunning it starts clean. In production use durable transactions, backups
+for the [host protocols](../src/kinmem/contracts.py). It keeps the log, the queue
+and the profiles in one temporary SQLite file, so rerunning it starts clean. In production use durable transactions, backups
 and a retry policy appropriate to your service.
 
 ```python
@@ -143,16 +144,20 @@ async def after_turn(uid, committed_history):
   A `search_only` source cannot anchor compression. Persist original rows with
   timestamps, `reply_to` and `memory_context_only`. Use globally unique aggregate
   IDs for `get_messages_by_aggregate_id`.
-- Store the L1 summary and queue its originals atomically. Roll back the entire
-  save if another worker has already aggregated any of the new originals.
-  Use strict FIFO for each user. Return only the ready head batch (`id`, stable unique `token`, `failures`) plus `new` and
-  `previous` original rows. Context-only rows and previous originals cannot
-  authorize edits.
-- Verify the queue head, invoke `publish` and acknowledge the batch in one SQL
-  transaction. A file replacement can survive an SQL rollback. On retry, present
-  the same batch so the profile's stored token can prevent duplicate edits.
-  While the head is deferred, return no batch unless its token is already
-  published. The host owns the retry interval, failure accounting and any
+- Store the L1 summary and queue the IDs of its originals atomically. The queue keeps
+  no copies of messages. Roll back the entire save if another worker has already
+  aggregated any of the new originals. Use strict FIFO for each user. Return only
+  the ready head batch (`id`, stable unique `token`, `failures`) plus its `new` and
+  `previous` rows, read from the log at that moment. Context-only rows and previous
+  originals cannot authorize edits.
+- In `finish_query_memory_batch`, open one transaction, check that the batch is still
+  the head and that its rows read the same, then invoke `publish` (it writes the
+  profile on that transaction), delete the batch and commit. Return False without
+  writing if a check fails; the library then prepares the batch again from the log.
+  If the profile changed since it was read, `publish` raises `ProfileConflict`, the
+  transaction rolls back and the batch is prepared again on the fresh profile. After
+  three such conflicts in one call the head is deferred without counting a failure.
+  The host owns the retry interval, failure accounting and any
   decision to park a batch. The SQLite example retries the same head after
   300 seconds, with no attempt limit. Repeated failures can block later writes
   for this user indefinitely. Monitor failure counts, queue age and
