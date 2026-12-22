@@ -755,13 +755,17 @@ Good summary
             report["status"] = "rejected"
             return
         with self._locked_store():
-            # The other process may have appended while the model answered:
-            # a history whose replaced events changed is left as it is.
+            # The other process may have written while the model answered:
+            # a history whose replaced events changed is left as it is, and so
+            # is one where a record now points at a replaced event (a writer can
+            # redirect a successor to an event without changing the event).
             applied: dict[str, list[dict]] = {}
             archive_entries = []
+            linked_ids = self._linked_successors()
             for track_id, (old_timeline, new_timeline, archived) in plans.items():
                 current = (self.tracks.get(track_id) or {}).get("timeline") or []
-                if current[:len(old_timeline)] != old_timeline:
+                replaced_ids = {row["id"] for entry in archived for row in entry["replaced"]}
+                if current[:len(old_timeline)] != old_timeline or linked_ids & replaced_ids:
                     report["rejected_tracks"] += 1
                     continue
                 applied[track_id] = new_timeline + current[len(old_timeline):]
