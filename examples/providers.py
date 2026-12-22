@@ -8,15 +8,18 @@ charges (a few cents).
 
 It does the whole cycle: an introduction seeds the profile, a conversation is summarized
 and queued, the writer adds a profile record from the queue, and after reopening the
-database the reader answers from the profile. Every model call is printed with its route,
-finish reason and tokens.
+database two reads follow. The first gets no search hits, so only the saved record can
+supply the cat's name; the second adds search hits for the reader model to compact. Every
+model call is printed with its route, finish reason and tokens. The run fails unless every
+call succeeded, both reads kept their own path without a fallback, and each answer cites
+the turns that mention the cat.
 """
 
 import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from kinmem import ContextCompressor, QueryMemoryStores, WindowSettings
+from kinmem import READER, SERVICE, WRITER, ContextCompressor, QueryMemoryStores, WindowSettings
 from kinmem.providers import from_env
 from quickstart import create_profile
 from sqlite_chat import ChatLog
@@ -35,14 +38,19 @@ TURNS = [
 ]
 
 
+CALLS = []
+
+
 def show(component, event, **fields):
     if (component, event) == ("kinmem.providers", "call"):
+        CALLS.append(fields)
         print(f"  {fields['purpose']}: {fields['provider']} {fields['model']} reasoning={fields['reasoning']} "
               f"max_tokens={fields['max_tokens']} {fields['outcome']} finish={fields['finish_reason']} "
               f"{fields['latency_ms']} ms usage={fields['usage']}")
 
 
 async def main():
+    CALLS.clear()
     gateway = from_env(events=show)
     with TemporaryDirectory() as folder:
         database = Path(folder) / "chat.sqlite3"
@@ -68,16 +76,32 @@ async def main():
             raise SystemExit("The write path did not add a profile record; see the calls above")
         log.db.close()
 
-        print("Read after reopening the database")
+        cat_turns = {turn["id"] for turn in history if "Pixel" in turn["content"]}
+        question = "What is my cat called?"
+        print("Read after reopening the database, from the profile only")
         log = ChatLog(database)
-        reopened = QueryMemoryStores(gateway, log.profiles)
-        hits = log.search(uid, "Pixel")
-        result = await reopened.for_user(uid).synthesize("What is my cat called, and what should you call me?",
-                                                          uid, raw_fragments=hits)
+        reopened = QueryMemoryStores(gateway, log.profiles).for_user(uid)
+        result = await reopened.synthesize(question, uid)
         print(result.context)
+        check(result, "curated", cat_turns, "The saved profile record")
+        print("Read with search hits, compacted by the reader model")
+        hits = log.search(uid, "Pixel")
+        result = await reopened.synthesize(question, uid, raw_fragments=hits)
+        print(result.context)
+        check(result, "compact_citation", {hit["id"] for hit in hits}, "The reader")
         log.db.close()
-        if result.path != "synthesized":
-            raise SystemExit(f"Reading fell back ({result.fallback_reason}); see the calls above")
+        failed = [f"{c['purpose']}: {c['outcome']}" for c in CALLS if c["outcome"] != "ok"]
+        if failed or {c["model_class"] for c in CALLS} != {SERVICE, WRITER, READER}:
+            raise SystemExit(f"Not every model class answered successfully: {failed}; see the calls above")
+
+
+def check(result, kind, sources, what):
+    """The read kept its own path and an answer span of `kind` cites only `sources`."""
+    if result.path != "synthesized" or result.fallback_reason:
+        raise SystemExit(f"Reading fell back ({result.fallback_reason or result.path}); see the calls above")
+    if not any(span["kind"] == kind and span["source_ids"] and set(span["source_ids"]) <= sources
+               for span in result.provenance):
+        raise SystemExit(f"{what} did not answer from the turns about the cat; see the calls above")
 
 
 if __name__ == "__main__":

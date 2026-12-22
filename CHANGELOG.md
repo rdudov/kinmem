@@ -16,7 +16,8 @@ every breaking change is listed here.
   level and a token reserve for reasoning (`MEASURED_ROUTES`, `OPENROUTER_ROUTES`).
   Failures, timeouts, refusals and safety stops become empty replies; a reply cut at
   the limit is returned as received; every call reports its finish reason and token
-  usage as a `("kinmem.providers", "call")` event.
+  usage as a `("kinmem.providers", "call")` event. CI runs the tests without and with
+  the extra.
 
 ### Breaking
 

@@ -17,9 +17,18 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install build
       - run: python -m build
-      - run: |
+      - name: Core without the providers extra
+        run: |
           wheel=$(echo dist/*.whl)
           python -m pip install "$wheel[test]"
-          python -m pytest
+          python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('aiohttp') is not None)"
+          python -m pytest -rs
           python examples/quickstart.py
           python examples/sqlite_chat.py
+      - name: With the providers extra
+        run: |
+          wheel=$(echo dist/*.whl)
+          python -m pip install "$wheel[test,providers]"
+          # Fails loudly if the extra is missing, so the adapter tests cannot be skipped as a whole.
+          python -c "import kinmem.providers"
+          python -m pytest -rs

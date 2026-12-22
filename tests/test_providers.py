@@ -244,7 +244,14 @@ def test_from_env_reads_keys_and_overrides():
 
 
 class ScriptedProviders(FakeProvider):
-    """Plays both direct providers for the whole example: DeepSeek writes, Gemini selects and reads."""
+    """Plays both direct providers for the whole example: DeepSeek writes, Gemini selects and reads.
+
+    `select_nothing` makes the selector return no records; `reader_reply` replaces the reader's answer.
+    """
+
+    def __init__(self, select_nothing=False, reader_reply=None):
+        super().__init__()
+        self.select_nothing, self.reader_reply = select_nothing, reader_reply
 
     async def handle(self, request):
         body = await request.json()
@@ -260,17 +267,17 @@ class ScriptedProviders(FakeProvider):
                 "text": "Sam's grey cat is called Pixel.", "sources": [source]}]})))
         data = json.loads(body["contents"][0]["parts"][0]["text"])
         if "memory_store" in data:
-            keys = [row["id"] for row in data["memory_store"]["records"]]
+            keys = [] if self.select_nothing else [row["id"] for row in data["memory_store"]["records"]]
             return web.json_response(gemini(json.dumps({"record_ids": keys, "histories": []})))
         key = data["conversation_history"][0]["id"]
-        return web.json_response(gemini(f"The cat is Pixel ({key})."))
+        reply = f"The cat is Pixel ({key})." if self.reader_reply is None else self.reader_reply
+        return web.json_response(gemini(reply))
 
 
-async def test_providers_example_runs_the_whole_cycle_over_http(monkeypatch, capsys):
+async def run_providers_example(monkeypatch, provider):
     import runpy
     from pathlib import Path
     examples = Path(__file__).resolve().parents[1] / "examples"
-    provider = ScriptedProviders()
     await provider.server.start_server()
     try:
         url = str(provider.server.make_url(""))
@@ -285,8 +292,28 @@ async def test_providers_example_runs_the_whole_cycle_over_http(monkeypatch, cap
         await runpy.run_path(str(examples / "providers.py"))["main"]()
     finally:
         await provider.server.close()
+
+
+async def test_providers_example_runs_the_whole_cycle_over_http(monkeypatch, capsys):
+    provider = ScriptedProviders()
+    await run_providers_example(monkeypatch, provider)
     out = capsys.readouterr().out
-    assert "Sam's grey cat is called Pixel." in out and "Please call me Sam." in out
+    profile_read = out.split("Read after reopening the database, from the profile only")[1]
+    assert "Sam's grey cat is called Pixel." in profile_read.split("Read with search hits")[0]
     models = [r["json"].get("model") or r["path"] for r in provider.requests]
-    assert models == ["deepseek-flash", "deepseek-flash", "/models/gemini-3.1-flash-lite:generateContent",
-                      "/models/gemini-4-hydrogen:generateContent"]
+    select, read = "/models/gemini-3.1-flash-lite:generateContent", "/models/gemini-4-hydrogen:generateContent"
+    assert models == ["deepseek-flash", "deepseek-flash", select, select, read]
+    # The profile-only read sends no conversation history to any model.
+    assert "conversation_history" not in json.dumps(provider.requests[2]["json"])
+
+
+@pytest.mark.parametrize("script, message", [
+    # The reader answers nothing: the library keeps curated memory and records a fallback reason.
+    (dict(reader_reply=""), "Reading fell back (raw_compaction:ValueError)"),
+    # The saved record is never selected, while conversation search still finds the cat.
+    (dict(select_nothing=True), "The saved profile record did not answer"),
+], ids=["empty_reader", "record_not_selected"])
+async def test_providers_example_fails_when_a_read_does_not_prove_recall(monkeypatch, script, message):
+    import re
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        await run_providers_example(monkeypatch, ScriptedProviders(**script))

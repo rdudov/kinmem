@@ -8,15 +8,17 @@ chat, gateway response, API key or production log.
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[test]' build
+python -m pip install -e '.[test,providers]' build
 python -m pytest
 python examples/quickstart.py
 python examples/sqlite_chat.py
 python -m build
 ```
 
-Keep the runtime independent of model SDKs. Include tests for failure paths and
-cross-user isolation when relevant. For prompt changes, describe the evaluations
+Without the `providers` extra the adapter tests in `tests/test_providers.py` are
+skipped; CI runs the suite both without and with it. Keep the runtime independent
+of model SDKs. Include tests for failure paths and cross-user isolation when
+relevant. For prompt changes, describe the evaluations
 you ran and their limits. An offline fixture can check plumbing, but cannot
 establish model quality. Document changes to stored data and upgrade implications.
 Use focused commits and explain any public API change in the pull request.
