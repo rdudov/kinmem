@@ -201,7 +201,8 @@ later (`RuntimeError` otherwise) and refuses a connection opened with `autocommi
 (`ValueError`). A write joins the transaction already open on the connection; without one it
 commits on its own.
 
-`create_profile` stores a first profile with version 1. It is not part of the protocol: the
+`create_profile` stores a first profile at a random 62-bit version, so a profile deleted and
+created again does not reuse a version a running handle still holds. It is not part of the protocol: the
 library never creates profiles, your application does. It never replaces an existing
 profile (`sqlite3.IntegrityError`). See [the profile format](#profile-json).
 
@@ -376,8 +377,8 @@ Profiles of one assistant, keyed by (`assistant_id`, `user_id`).
 
 | Method | Must return or do |
 | --- | --- |
-| `load_profile(user_id)` | `(profile, version)` or None if the user has no profile. |
-| `save_profile(user_id, profile, version, topics=, compacted=)` | Only if the stored version is still `version`: replace the profile, increase the version, add each archive topic (`topic_id -> topic`), append each `compacted` entry, all in one write. Otherwise raise `ProfileConflict` and write nothing. A topic ID that already holds a **different** topic raises `ValueError`; the same topic again is a no-op. If a transaction is open on the connection, join it; otherwise be atomic on your own. |
+| `load_profile(user_id)` | `(profile, version)` or None if the user has no profile. The version changes on every write and is never given to the same user twice, also after the profile is deleted and created again: the library reuses a loaded profile while the version is unchanged and checks writes against it. |
+| `save_profile(user_id, profile, version, topics=, compacted=)` | Only if the stored version is still `version`: replace the profile, give it a new version, add each archive topic (`topic_id -> topic`), append each `compacted` entry, all in one write. Otherwise raise `ProfileConflict` and write nothing. A topic ID that already holds a **different** topic raises `ValueError`; the same topic again is a no-op. If a transaction is open on the connection, join it; otherwise be atomic on your own. |
 | `load_topics(user_id, topic_ids)` | The user's archived topics with these IDs; leave out missing ones. |
 
 Use the connection of your log and queue, so that `publish` inside

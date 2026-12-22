@@ -14,12 +14,15 @@ Schema (created if missing):
     kinmem_archive_topics(assistant_id, user_id, topic_id, topic)   topics moved out of the profile
     kinmem_compacted_events(id, assistant_id, user_id, entry)       originals replaced by compaction
 
-All JSON is stored as UTF-8 text.
+All JSON is stored as UTF-8 text. A profile starts at a random 62-bit version and each write
+adds 1, so a profile deleted and created again does not reuse the version a running handle
+still holds (the chance of a repeat is about one in 2**62).
 """
 
 from __future__ import annotations
 
 import json
+import secrets
 import sqlite3
 from contextlib import contextmanager
 
@@ -91,8 +94,8 @@ class SQLiteProfileStore:
     def create_profile(self, user_id: str, profile: dict) -> None:
         """Store a first profile. An existing profile is never replaced (sqlite3.IntegrityError)."""
         with self._write():
-            self.db.execute("INSERT INTO kinmem_profiles(assistant_id, user_id, version, profile) VALUES (?,?,1,?)",
-                            (self.assistant_id, str(user_id), _dump(profile)))
+            self.db.execute("INSERT INTO kinmem_profiles(assistant_id, user_id, version, profile) VALUES (?,?,?,?)",
+                            (self.assistant_id, str(user_id), secrets.randbits(62), _dump(profile)))
 
     def load_profile(self, user_id: str):
         row = self.db.execute("SELECT profile, version FROM kinmem_profiles WHERE assistant_id=? AND user_id=?",

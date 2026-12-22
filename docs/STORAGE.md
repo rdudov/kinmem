@@ -86,7 +86,7 @@ kinmem_compacted_events(id INTEGER PRIMARY KEY, assistant_id TEXT, user_id TEXT,
 
 | Table | One row is | JSON column holds |
 | --- | --- | --- |
-| `kinmem_profiles` | The active profile of one user, with a version for optimistic locking. | `user_name`, `core_ids`, `records`, `tracks`, `row_handles`, `archive_topics` ([format](REFERENCE.md#profile-json)). Up to 180,000 bytes. |
+| `kinmem_profiles` | The active profile of one user, with a version for optimistic locking. The reference store starts each profile at a random 62-bit version and adds 1 per write. | `user_name`, `core_ids`, `records`, `tracks`, `row_handles`, `archive_topics` ([format](REFERENCE.md#profile-json)). Up to 180,000 bytes. |
 | `kinmem_archive_topics` | A group of older records and story events moved out of the active profile. Never changed after it is written. | `{"records": [...], "tracks": [...]}` in the profile's own format. Its title and dates are in the profile's `archive_topics` index. Up to 8,000 bytes each. |
 | `kinmem_compacted_events` | Story events replaced by a period summary, kept as they were. | `{"compacted_at", "track_id", "summary_id", "replaced": [events]}`. |
 
@@ -132,7 +132,9 @@ COMMIT;
 After this a new `QueryMemoryStores` returns None for the user. A handle that a running
 process already holds raises `LookupError` on its next read: catch it, or create a new
 `QueryMemoryStores` and the `ContextCompressor` that uses it (or restart) so that `for_user`
-returns None again. Backups, provider-side logs and your own caches are outside the library.
+returns None again. If you create a new profile for the user instead, the held handle reads
+the new profile on its next call: the new profile never gets the version of the deleted one,
+so the handle does not keep the old data and a write prepared on the old profile is refused. Backups, provider-side logs and your own caches are outside the library.
 
 Deleting single messages does not change the profile: facts already written from them stay,
 citing IDs that no longer resolve. A queued batch whose message was deleted is read with that
@@ -146,7 +148,8 @@ Kinmem is designed to sit inside the database your chat already uses:
 1. Add `memory_context_only`, `reply_to` and `aggregate_id` to your message table.
 2. Add a summaries table and a queue table (shapes above).
 3. Give `SQLiteProfileStore` the same connection, or implement `ProfileStore` on the same
-   database (Postgres: three tables, `UPDATE … WHERE version = ?` for the version check).
+   database (Postgres: three tables, `UPDATE … WHERE version = ?` for the version check; start
+   a new profile at a version no earlier profile of that user had, for example from a sequence).
 4. Implement `ConversationLog` over those tables. `finish_query_memory_batch` opens one
    transaction, checks the head, calls `publish` and deletes the batch: the profile write and
    the acknowledgment then commit or roll back together.

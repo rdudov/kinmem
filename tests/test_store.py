@@ -59,15 +59,16 @@ def test_writes_commit_alone_or_with_the_open_transaction(tmp_path):
     store = SQLiteProfileStore(sqlite3.connect(path), "demo")
     reader = SQLiteProfileStore(sqlite3.connect(path), "demo")
     store.create_profile("u", intro())
-    store.save_profile("u", intro("Rae"), 1)
-    assert reader.load_profile("u") == (intro("Rae"), 2)
+    version = store.load_profile("u")[1]
+    store.save_profile("u", intro("Rae"), version)
+    assert reader.load_profile("u") == (intro("Rae"), version + 1)
     store.db.execute("CREATE TABLE host(x)")
     with pytest.raises(RuntimeError):
         with store.db:
             store.db.execute("INSERT INTO host VALUES (1)")     # opens the host transaction
-            store.save_profile("u", intro("Lee"), 2)
+            store.save_profile("u", intro("Lee"), version + 1)
             raise RuntimeError("host rolls back")
-    assert reader.load_profile("u") == (intro("Rae"), 2)
+    assert reader.load_profile("u") == (intro("Rae"), version + 1)
     assert reader.db.execute("SELECT COUNT(*) FROM host").fetchone()[0] == 0
     store.db.close()
     reader.db.close()
@@ -124,11 +125,12 @@ class Writer:
 async def test_two_workers_on_the_same_head_publish_one_edit(host):
     """Two processes (two registries) prepare the same head; one publishes, the other finds it done."""
     log = queue_one_batch(host)
+    first_version = log.profiles.load_profile("a")[1]
     gateway = Writer(during=lambda _n: asyncio.sleep(0))
     workers = [QueryMemoryStores(gateway, log.profiles).for_user("a") for _ in range(2)]
     await asyncio.gather(*(worker.update_from_compression("a", log) for worker in workers))
     payload, version = log.profiles.load_profile("a")
-    assert [r["value"] for r in payload["records"]] == ["I'm Mel.", "June 2"] and version == 2
+    assert [r["value"] for r in payload["records"]] == ["I'm Mel.", "June 2"] and version == first_version + 1
     assert gateway.calls == 2 and queue_state(log) == (0, 0)
     log.db.close()
 

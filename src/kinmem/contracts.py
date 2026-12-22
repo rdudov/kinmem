@@ -134,11 +134,16 @@ class ProfileStore(Protocol):
     assistant_id: str
 
     def load_profile(self, user_id: str) -> Optional[tuple[dict, int]]:
-        """Return (profile, version), or None if the user has no profile."""
+        """Return (profile, version), or None if the user has no profile.
+
+        The version changes on every write and is never given to the same user twice, also
+        after the profile is deleted and created again: the library reuses a loaded profile
+        while its version is unchanged.
+        """
 
     def save_profile(self, user_id: str, profile: dict, version: int, *, topics: dict[str, dict] | None = None,
                      compacted: list[dict] | None = None) -> None:
-        """Replace the profile if its version is still `version` and increase the version.
+        """Replace the profile if its version is still `version` and give it a new version.
 
         Otherwise raise ProfileConflict and write nothing. In the same write add the new
         archive `topics` (topic ID -> topic) and append the `compacted` events. A topic ID

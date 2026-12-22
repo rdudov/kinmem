@@ -8,7 +8,7 @@ import sqlite3
 
 import pytest
 
-from kinmem import ContextCompressor, MemorySettings, ModelReply, QueryMemoryStores, QueryMemorySynthesizer
+from kinmem import ContextCompressor, MemorySettings, ModelReply, ProfileConflict, QueryMemoryStores, QueryMemorySynthesizer
 from kinmem.window import source_id
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -144,6 +144,32 @@ async def test_non_ascii_sources_round_trip_without_translation(host):
     memory = await store.synthesize("What did I say?", "a")
     assert value in memory.context
     assert memory.provenance[0]["source_ids"] == [1]
+    log.db.close()
+
+
+@pytest.mark.asyncio
+async def test_a_held_handle_reads_a_recreated_profile_and_its_old_version_is_stale(host):
+    class Gateway:
+        async def complete(self, call):
+            return ModelReply('{"record_ids":[],"histories":[]}')
+
+    log = host["ChatLog"]()
+    host["create_profile"](log.profiles, "a", log.append("a", "2026-04-01", "user", "I'm Mel."))
+    store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
+    assert "Mel" in (await store.synthesize("Who am I?", "a")).context
+    payload, old_version = log.profiles.load_profile("a")
+    with log.db:
+        log.db.execute("DELETE FROM kinmem_profiles WHERE user_id='a'")
+    with pytest.raises(LookupError):
+        await store.synthesize("Who am I?", "a")
+    rae = log.append("a", "2026-04-02", "user", "I'm Rae.")
+    host["create_profile"](log.profiles, "a", rae)
+    memory = await store.synthesize("Who am I?", "a")
+    assert "Rae" in memory.context and "Mel" not in memory.context
+    assert memory.provenance[0]["source_ids"] == [rae["id"]]
+    with pytest.raises(ProfileConflict):
+        log.profiles.save_profile("a", payload, old_version)
+    assert "Rae" in json.dumps(stored(log))
     log.db.close()
 
 
