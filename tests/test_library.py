@@ -58,6 +58,24 @@ def test_no_host_imports_and_no_environment_reads():
                 assert all(n.split(".")[0] in sys.stdlib_module_names | {"kinmem"} for n in names), path.name
             if isinstance(node, ast.Attribute) and node.attr in {"getenv", "environ"}:
                 pytest.fail(f"{path.name} reads the environment")
+            if isinstance(node, ast.ImportFrom) and node.level and (node.module or "").startswith("providers"):
+                pytest.fail(f"{path.name} imports the optional providers package")
+
+
+def test_importing_the_core_loads_no_provider_code_or_http_client():
+    import subprocess
+    code = "import kinmem, sys; print(sorted(m for m in sys.modules if m.startswith(('kinmem.providers', 'aiohttp'))))"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "[]"
+
+
+def test_only_the_provider_factory_reads_the_environment():
+    readers = set()
+    for path in (SRC / "providers").glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        if any(isinstance(node, ast.Attribute) and node.attr in {"getenv", "environ"} for node in ast.walk(tree)):
+            readers.add(path.name)
+    assert readers == {"gateway.py"}
 
 
 @pytest.mark.asyncio

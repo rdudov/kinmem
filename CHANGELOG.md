@@ -5,7 +5,24 @@ every breaking change is listed here.
 
 ## Unreleased
 
+### Added
+
+- `kinmem.providers`, an optional package with direct DeepSeek, Gemini (native
+  `generateContent`) and OpenRouter adapters. Install the `providers` extra (aiohttp);
+  the core keeps no runtime dependencies and never imports it.
+  `kinmem.providers.from_env()` reads `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`,
+  `OPENROUTER_API_KEY` and the `KINMEM_*_MODEL` overrides and returns a ready
+  `ModelGateway`. Each model class has a fixed route: provider, model, reasoning
+  level and a token reserve for reasoning (`MEASURED_ROUTES`, `OPENROUTER_ROUTES`).
+  Failures, timeouts, refusals and safety stops become empty replies; a reply cut at
+  the limit is returned as received; every call reports its finish reason and token
+  usage as a `("kinmem.providers", "call")` event.
+
 ### Breaking
+
+- `examples/chat_gateway.py` (an OpenAI SDK adapter that sent no reasoning level) is
+  replaced by `examples/providers.py`, which runs the whole write and read cycle
+  through `kinmem.providers`.
 
 - Profiles live in a database instead of files. The host implements the new
   `ProfileStore` protocol (load a profile with its version, save it only if the

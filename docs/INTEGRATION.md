@@ -72,22 +72,34 @@ system prompt, token budget, temperature, optional schema and deadline. Return
 `ModelReply("")` on a refusal, provider failure or timeout. Return truncated text
 as received. A model call ID is optional. [Choose a route for each model class](MODELS.md).
 
-[chat_gateway.py](../examples/chat_gateway.py) is an optional Chat Completions
-adapter. Install the [Python SDK](https://github.com/openai/openai-python) and
-supply `OPENAI_API_KEY` and `KINMEM_MODEL` via your secret manager or shell.
-Optionally set `OPENAI_BASE_URL` to a trusted compatible endpoint. The script sends
-a fictional introduction to the configured endpoint and can incur charges.
+### Ready adapters
+
+`kinmem.providers` calls DeepSeek, Gemini (native `generateContent`) and OpenRouter
+directly, without an intermediate gateway. It needs the `providers` extra (aiohttp);
+the core never imports it.
 
 ```sh
-python -m pip install openai
-python examples/chat_gateway.py
+python -m pip install ".[providers]"
+export DEEPSEEK_API_KEY=... GEMINI_API_KEY=...   # or only OPENROUTER_API_KEY
+python examples/providers.py
 ```
 
-The adapter expects support for `max_completion_tokens`, temperature and non-strict
-JSON schema responses. Adjust these options to your endpoint. It was checked with
-simulated HTTP responses, without a live provider. Override a route with
-`KINMEM_SERVICE_MODEL`, `KINMEM_WRITER_MODEL`, `KINMEM_READER_MODEL` or
-`KINMEM_STRONG_MODEL`.
+```python
+from kinmem.providers import from_env
+gateway = from_env()   # the only code that reads the keys and KINMEM_*_MODEL overrides
+```
+
+`from_env` uses the direct measured routes when both `DEEPSEEK_API_KEY` and
+`GEMINI_API_KEY` are set, otherwise the same models through OpenRouter when
+`OPENROUTER_API_KEY` is set. `KINMEM_SERVICE_MODEL`, `KINMEM_WRITER_MODEL`,
+`KINMEM_READER_MODEL` and `KINMEM_STRONG_MODEL` replace the model of one class and keep
+its provider and reasoning level. For anything else pass `routes=` with your own
+`Route(provider, model, reasoning, reserve_tokens)` per class, and `session=` to reuse
+one `aiohttp.ClientSession`. Each call emits a `("kinmem.providers", "call")` event to
+`events=` with the route, outcome, finish reason, token usage and latency, and logs its
+finish reason on the `kinmem.providers` logger. The example sends a fictional
+conversation to the providers and incurs charges. The adapters were tested against
+simulated HTTP responses.
 
 ## 3. Read before answering
 

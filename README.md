@@ -11,7 +11,7 @@ assistant also needs to know what happened in May. Kinmem keeps dated facts and 
 alongside a searchable conversation log, so your assistant can recover the plan, the
 cancellation and the messages behind both.
 
-**Python 3.11+ · POSIX (tested on Linux) · MIT · Alpha · No runtime dependencies**
+**Python 3.11+ · POSIX (tested on Linux) · MIT · Alpha · No runtime dependencies (provider adapters: optional `aiohttp`)**
 
 You bring a chat log, search and an async model gateway. Kinmem compresses older turns,
 maintains one profile per user, and returns a bounded block of context with source references.
@@ -36,7 +36,12 @@ The [first demo](examples/quickstart.py) creates a private profile from a confir
 introduction, retrieves a train booking and prints the IDs of both source messages.
 The [second demo](examples/sqlite_chat.py) processes a chat with 20 turns through SQLite,
 compresses older messages, writes a new fact and recalls it. Both use scripted model
-responses and disposable storage. For a live endpoint see the [optional adapter](examples/chat_gateway.py).
+responses and disposable storage.
+
+For live models install `kinmem[providers]` and call `kinmem.providers.from_env()`.
+It returns a ready gateway with direct DeepSeek, Gemini and OpenRouter adapters. Different stages use
+different models: a fast model selects memories, a cheap reasoning model writes the profile, a
+long-context model reads search hits ([routes](docs/MODELS.md), [live example](examples/providers.py)).
 
 ## Read before a reply
 

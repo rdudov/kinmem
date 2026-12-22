@@ -1,9 +1,41 @@
 # Choosing models
 
-Map each `ModelCall.model_class` to an endpoint in your gateway. Kinmem does not
-contact a provider directly. The names below are the original experiment's routing
-labels. They are starting points for evaluation. Availability, aliases and provider
-options vary, so use models your gateway actually supports.
+Different stages need different models, not one strong model for everything. Each
+`ModelCall.model_class` is a route: selection needs a fast structured-output model,
+writing needs a cheap reasoning model, reading search hits needs a long context.
+
+`kinmem.providers` (extra `kinmem[providers]`) has this routing ready. `from_env()`
+builds a gateway that calls the providers directly; `MEASURED_ROUTES` repeats the
+measured route and `OPENROUTER_ROUTES` sends the same models through OpenRouter. Every
+route fixes the provider, the model, the reasoning level and a token reserve for
+reasoning, for all calls of its class:
+
+| Class | Direct (`MEASURED_ROUTES`) | OpenRouter (`OPENROUTER_ROUTES`) | Reasoning | Reserve |
+| --- | --- | --- | --- | --- |
+| `SERVICE` | Gemini `gemini-3.1-flash-lite` | `google/gemini-3.1-flash-lite` | minimal | 0 |
+| `WRITER` | DeepSeek `deepseek-flash` | `deepseek/deepseek-v4.1-flash-1214` | low | 0 |
+| `READER` | Gemini `gemini-4-hydrogen` | `google/gemini-4-hydrogen` | low | 0 |
+| `STRONG` | Gemini `gemini-4-neon` | `google/gemini-4-neon` | low | 4,096 |
+
+All four direct names are public model IDs of their providers (checked 2026-12-22).
+DeepSeek serves `deepseek-flash` with the build OpenRouter lists as
+`deepseek-v4.1-flash-1214`. The providers count reasoning inside the output limit, and
+a reasoning model left at its default level (high for DeepSeek and these Gemini
+models) can spend the whole budget on reasoning and return nothing. The library's
+`WRITER` and `READER` budgets already include that headroom, as measured, so their
+reserve is 0. Compaction was not measured; its route adds 4,096 tokens. A reply cut at
+the limit is returned as received and logged with its finish reason; an empty cut
+reply is logged as `reasoning_exhausted`.
+
+Structured output: Gemini receives the schema as `responseJsonSchema`, OpenRouter as a
+non-strict `response_format.json_schema`. DeepSeek has no JSON schema output
+(`json_object` only), so the schema is not sent there; the library parses JSON replies
+itself. Only `SERVICE` selection sends a schema.
+
+With your own gateway, map each class to a model your endpoint supports and pass the
+reasoning level yourself; `ModelCall` carries no reasoning field.
+
+## What each stage needs
 
 | Stage | Route | Starting recommendation |
 | --- | --- | --- |
@@ -24,7 +56,7 @@ cached prompt prefix, rows are addressed by short handles, and replies are plain
 without `json_schema`. The writer budgets (6,096 tokens for L1, 12,000 for edits and row
 selection) include reasoning. Search hits are read by `READER` with the long note prompt.
 `MemorySettings()` leaves row selection off, as measured. Archive lookup and memory
-selection use `SERVICE`. The gateway controls the actual provider.
+selection use `SERVICE`.
 The default `raw_history_input_tokens` is 100,000, estimated from UTF-8 bytes.
 Leave room for the question, system prompt and output in your model's actual window.
 
@@ -47,4 +79,4 @@ explicitly return `{"archive_topic_ids":[]}` when no archive data is needed.
    and latency without cache hits. Smaller models can be expensive when retries
    or longer prompts erase their price advantage.
 
-[Benchmark and limits](BENCHMARK.md) · [Gateway example](../examples/chat_gateway.py)
+[Benchmark and limits](BENCHMARK.md) · [Provider example](../examples/providers.py)

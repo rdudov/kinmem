@@ -28,6 +28,8 @@ Issues = "https://github.com/rdudov/kinmem/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.24"]
+# Direct DeepSeek, Gemini and OpenRouter adapters (kinmem.providers).
+providers = ["aiohttp>=3.9"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
