@@ -33,14 +33,23 @@ db=sqlite3.connect((root/'results.sqlite').resolve().as_uri()+'?mode=ro',uri=Tru
 qids={q["id"]:q["checkpoint"] for q in map(json.loads,(dataset/"questions.jsonl").read_text().splitlines())}
 check(set(db.execute('select user,system,qid from expected'))=={('main',s,q) for s in systems for q in qids},"expected matrix")
 # A failure is a journal entry, not a verdict on the run: every recorded failure must have been
-# completed later (the cell has an answer, both scores and no note). An open one fails the audit.
+# completed later. An answer or judge failure is closed by its cell (an answer, both scores, no
+# note). A memory_queue failure names a checkpoint; it is closed when that checkpoint's snapshot
+# was later written whole and every probe asked there was completed. An open one fails the audit.
+def cell_done(user,system,qid):
+    return db.execute('''select 1 from results r join judge2 j using(user,system,qid) where r.user=? and r.system=?
+                         and r.qid=? and r.score is not null and j.score is not null and coalesce(r.note,'')=''
+                         and length(trim(r.answer))>0''',(user,system,qid)).fetchone() is not None
+def queue_whole(user,system,cp):
+    path=root/'snapshots'/user/system/cp/'queue_state.json'
+    state=json.loads(path.read_text()) if path.is_file() else {"incomplete":True}
+    return not state.get("incomplete") and not state.get("drain_stops")
 open_failures=[]
 for user,system,qid,stage in db.execute('select distinct user,system,qid,stage from failures'):
     if stage=="memory_queue":
-        open_failures.append((user,system,qid,stage)); continue
-    done=db.execute('''select 1 from results r join judge2 j using(user,system,qid) where r.user=? and r.system=?
-                       and r.qid=? and r.score is not null and j.score is not null and coalesce(r.note,'')=''
-                       and length(trim(r.answer))>0''',(user,system,qid)).fetchone()
+        done=queue_whole(user,system,qid) and all(cell_done(user,system,q) for q,cp in qids.items() if cp==qid)
+    else:
+        done=cell_done(user,system,qid)
     if not done:
         open_failures.append((user,system,qid,stage))
 check(not open_failures,"failures still open: "+json.dumps(sorted(open_failures)))

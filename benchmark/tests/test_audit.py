@@ -87,3 +87,30 @@ def test_a_memory_still_being_written_fails_the_audit(tmp_path):
     state.write_text(json.dumps({"pending": 2, "incomplete": True, "drain_stops": []}))
     result = audit(run, tmp_path / "dataset")
     assert result.returncode != 0 and "C1 queue" in result.stderr
+
+
+def test_a_queue_failure_closed_by_a_later_whole_checkpoint_passes(tmp_path):
+    # A first pass journaled C1 as unfinished and left its probes unanswered; the rerun replayed
+    # C1 whole and answered them. The journal entry stays, and the audit accepts it as closed.
+    run = build_run(tmp_path, failures=[("ours", "C1", "memory_queue"), ("window", "v1", "judge")])
+    result = audit(run, tmp_path / "dataset")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_a_queue_failure_whose_checkpoint_is_still_incomplete_fails_the_audit(tmp_path):
+    run = build_run(tmp_path, failures=[("ours", "C1", "memory_queue")])
+    (run / "snapshots/main/ours/C1/queue_state.json").write_text(
+        json.dumps({"pending": 2, "incomplete": True, "drain_stops": []}))
+    result = audit(run, tmp_path / "dataset")
+    assert result.returncode != 0 and "failures still open" in result.stderr and "memory_queue" in result.stderr
+
+
+def test_a_queue_failure_whose_probes_were_never_answered_fails_the_audit(tmp_path):
+    run = build_run(tmp_path, failures=[("ours", "C1", "memory_queue")])
+    db = sqlite3.connect(run / "results.sqlite")
+    db.execute("DELETE FROM results WHERE system='ours' AND qid='v2'")
+    db.execute("DELETE FROM judge2 WHERE system='ours' AND qid='v2'")
+    db.commit()
+    db.close()
+    result = audit(run, tmp_path / "dataset")
+    assert result.returncode != 0 and "failures still open" in result.stderr

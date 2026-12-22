@@ -24,7 +24,7 @@ of anything.
 ```sh
 cd benchmark
 pip install -e .. -r requirements.txt
-sha256sum -c dataset/hashes.sha256
+(cd dataset && sha256sum -c hashes.sha256)   # manifest paths are relative to dataset/
 python -m bench.run --config stub --dataset dataset/en --validate-only
 systems=ours,full,no_memory,window,compressed,plain_search,plain_fts
 python -m bench.run --config stub --dataset dataset/en --systems "$systems" \

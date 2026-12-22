@@ -55,7 +55,7 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install . -r benchmark/requirements.txt
       - name: The dataset is the one the published run used
-        run: cd benchmark && sha256sum -c dataset/hashes.sha256
+        run: cd benchmark/dataset && sha256sum -c hashes.sha256
       - name: Offline replay and audit (stub models, no key)
         run: |
           cd benchmark

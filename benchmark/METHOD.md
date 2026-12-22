@@ -141,7 +141,9 @@ that is not, and is meant to be run before any number is quoted:
 * every (system, probe) cell expected was answered, with both verdicts, a non-empty answer and no
   note;
 * every failure recorded in the journal was **later completed** — a transient error in a
-  multi-hour run is normal, an error that was never resolved is not;
+  multi-hour run is normal, an error that was never resolved is not. An answer or judge failure
+  is closed by its completed cell; a checkpoint whose memory was still being written is closed
+  when a rerun replayed it whole and answered every probe asked there;
 * no orphans in either direction between answers and second verdicts;
 * at every checkpoint `ours` had a profile and owed no queued write: a system whose own memory
   was still being written is not that system;
@@ -196,7 +198,7 @@ it now stands. The differences:
 ```sh
 cd benchmark
 pip install -e .. -r requirements.txt            # the package under test and the harness
-sha256sum -c dataset/hashes.sha256
+(cd dataset && sha256sum -c hashes.sha256)   # manifest paths are relative to dataset/
 
 # Offline: deterministic stub models, no key, no cost. Proves wiring, never quality.
 python -m bench.run --config stub --dataset dataset/en --validate-only

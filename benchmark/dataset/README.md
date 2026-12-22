@@ -118,7 +118,8 @@ The harness that replays it lives beside it in this repository: see
 [`../METHOD.md`](../METHOD.md) and [`../README.md`](../README.md).
 
 ```sh
-cd benchmark && sha256sum -c dataset/hashes.sha256
+cd benchmark
+(cd dataset && sha256sum -c hashes.sha256)   # manifest paths are relative to dataset/
 python -m bench.run --config stub --dataset dataset/en --validate-only
 ```
 
