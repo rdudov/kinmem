@@ -8,7 +8,7 @@ import sqlite3
 
 import pytest
 
-from kinmem import ContextCompressor, ModelReply, QueryMemoryStores
+from kinmem import ContextCompressor, MemorySettings, ModelReply, QueryMemoryStores, QueryMemorySynthesizer
 from kinmem.window import source_id
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -235,11 +235,41 @@ async def test_restore_and_change_archived_record(pending, fence):
     assert log.db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 0
 
 
+def make_ready(log):
+    with log.db:
+        log.db.execute("UPDATE batches SET retry_after=0")
+
+
+def queue_second_batch(log, text="I start rehearsals on May 3."):
+    log.append("a", "2026-04-03", "user", text)
+    log.save_l1_batch("a", "Summary 2", log.get_messages_without_aggregate("a"), None, False,
+                      update_memory=True, previous_originals=[])
+
+
+class Scripted:
+    """Answers memory_profile_update with the next scripted reply, then adds a record from the last source."""
+
+    def __init__(self, *replies):
+        self.replies, self.calls = list(replies), []
+
+    async def complete(self, call):
+        self.calls.append(call.purpose)
+        assert call.purpose == "memory_profile_update"
+        if self.replies:
+            reply = self.replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return ModelReply(reply)
+        source = json.loads(call.prompt)["new_messages"][-1]["id"]
+        return ModelReply(json.dumps({"edits": [{"action": "add_record", "subject": "Mel", "field": "Next step",
+                                                 "text": "Scripted fact", "sources": [source]}]}))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply", ["", '{"ids":[]}', '{"archive_topic_ids":null}',
                                   'prefix {"archive_topic_ids":[]}', '```json\n{"archive_topic_ids":[]}',
                                   '```json\n{"archive_topic_ids":[]}\n```\ntrailing text'])
-async def test_invalid_archive_lookup_defers_without_calling_writer(pending, caplog, reply):
+async def test_invalid_archive_lookup_is_counted_and_never_calls_writer(pending, caplog, reply):
     log = pending
     payload = stored(log)
     payload["archive_topics"] = [{"id": "topic", "title": "Play"}]
@@ -252,39 +282,138 @@ async def test_invalid_archive_lookup_defers_without_calling_writer(pending, cap
             return ModelReply(reply)
 
     store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
-    for n in range(4):
-        log.db.execute("UPDATE batches SET retry_after=0")
+    for n in range(store.settings.max_failures - 1):
+        make_ready(log)
         await store.update_from_compression("a", log)
-        assert log.db.execute("SELECT failures FROM batches").fetchone()[0] == n + 1
+        assert tuple(queued(log)) == (1, n + 1)
         assert log.next_query_memory_batch("a") is None
-    assert calls == ["memory_archive_lookup"] * 4
-    assert "rejected" not in caplog.text and "count_failure=True" in caplog.text
+    make_ready(log)
+    await store.update_from_compression("a", log)
+    assert tuple(queued(log)) == (0, 0)
+    assert calls == ["memory_archive_lookup"] * store.settings.max_failures
+    assert caplog.text.count("archive_lookup_failed") == store.settings.max_failures
     assert stored(log) == payload
 
 
 @pytest.mark.asyncio
-async def test_capacity_stall_is_visible_and_retry_does_not_repeat_model_calls(host, pending):
+async def test_a_full_profile_drops_the_batch_without_repeating_model_calls_and_the_queue_moves_on(host, pending):
+    """Capacity counts as a failure: the head is dropped unwritten, and the next batch is processed."""
     log = pending
     snapshot = stored(log)
-    events, calls = [], []
-
-    class Gateway(host["FixtureGateway"]):
-        async def complete(self, call):
-            calls.append(call.purpose)
-            return await super().complete(call)
-
-    store = QueryMemoryStores(Gateway(), log.profiles,
+    events = []
+    gateway = Scripted()
+    store = QueryMemoryStores(gateway, log.profiles,
                               events=lambda *a, **k: events.append((a, k))).for_user("a")
     store.MAX_ACTIVE_STORE_BYTES = store._active_bytes(snapshot) + 60
-    for _ in range(2):
-        log.db.execute("UPDATE batches SET retry_after=0")
+    queue_second_batch(log)
+    for _ in range(store.settings.max_failures):
+        make_ready(log)
         await store.update_from_compression("a", log)
-        assert log.db.execute("SELECT failures FROM batches").fetchone()[0] == 0
         assert stored(log) == snapshot
-    assert calls == ["memory_profile_update"]
-    assert events == [(("memory.profile", "deferred"), {
-        "reason": "profile capacity", "batch_id": 1, "limit_bytes": store.MAX_ACTIVE_STORE_BYTES,
-    })] * 2
+    assert gateway.calls == ["memory_profile_update"]       # retries on the same snapshot skip the model
+    assert events == [
+        (("memory.profile", "deferred"), {"batch_id": 1, "reason": "profile_capacity", "failures": 1, "counted": True}),
+        (("memory.profile", "deferred"), {"batch_id": 1, "reason": "profile_capacity", "failures": 2, "counted": True}),
+        (("memory.profile", "dropped"), {"batch_id": 1, "reason": "profile_capacity", "failures": 3,
+                                         "message_ids": [1, 2, 3]}),
+    ]
+    assert tuple(queued(log)) == (1, 0)
+    store.MAX_ACTIVE_STORE_BYTES = QueryMemorySynthesizer.MAX_ACTIVE_STORE_BYTES   # space was freed
+    await store.update_from_compression("a", log)
+    assert tuple(queued(log)) == (0, 0)
+    assert [r["value"] for r in records(log)] == ["I'm Mel.", "Scripted fact"]
+    assert [r["source_ids"] for r in records(log)][1] == ["db:4"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_empty_replies_drop_the_batch_and_log_ids_without_text(host, pending, caplog):
+    log = pending
+    events = []
+    gateway = Scripted(*[""] * 3)
+    queue_second_batch(log)
+    store = QueryMemoryStores(gateway, log.profiles, events=lambda *a, **k: events.append((a, k))).for_user("a")
+    for _ in range(3):
+        make_ready(log)
+        await store.update_from_compression("a", log)
+    assert [r["value"] for r in records(log)] == ["I'm Mel."]          # the dropped batch left no trace
+    assert events[-1] == (("memory.profile", "dropped"),
+                          {"batch_id": 1, "reason": "empty_reply", "failures": 3, "message_ids": [1, 2, 3]})
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert [r.getMessage() for r in warnings] == [
+        "Query-memory batch 1 deferred, failure 1 of 3: empty_reply",
+        "Query-memory batch 1 deferred, failure 2 of 3: empty_reply",
+        "Query-memory batch 1 dropped after 3 failures: empty_reply; messages [1, 2, 3]",
+    ]
+    await store.update_from_compression("a", log)                       # the next batch is processed at once
+    assert tuple(queued(log)) == (0, 0)
+    assert [r["value"] for r in records(log)] == ["I'm Mel.", "Scripted fact"]
+    texts = [row["content"] for row in log.rows("SELECT content FROM messages")]
+    for text in texts:
+        assert text not in caplog.text and text not in repr(events)
+
+
+@pytest.mark.asyncio
+async def test_success_after_failures_publishes_and_the_next_batch_starts_from_zero(pending):
+    """Failures belong to a batch: a published batch takes its count with it."""
+    log = pending
+    gateway = Scripted("", "not json")
+    store = QueryMemoryStores(gateway, log.profiles).for_user("a")
+    for n in (1, 2):
+        make_ready(log)
+        await store.update_from_compression("a", log)
+        assert tuple(queued(log)) == (1, n)
+    queue_second_batch(log)
+    make_ready(log)
+    await store.update_from_compression("a", log)
+    assert tuple(queued(log)) == (1, 0)
+    assert [r["value"] for r in records(log)] == ["I'm Mel.", "Scripted fact"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply, reason", [
+    ("", "empty_reply"),
+    ("   \n", "empty_reply"),
+    ('{"edits": [', "unparsable"),
+    ('["edits"]', "unparsable"),
+    ('{"edits":[{"action":"correct_event","target":"missing","text":"x","sources":["db:3"]}]}',
+     "invalid_edit:unknown_event"),
+    ('{"edits":[{"action":"add_record","subject":"Mel","field":"Play","text":"x","sources":["db:2"]}]}',
+     "invalid_edit:source"),
+    ('{"edits":[],"note":""}', "invalid_edit:reply_shape"),
+    (RuntimeError("provider exploded"), "unexpected_error"),
+])
+async def test_each_failure_is_deferred_with_its_reason_code(pending, caplog, reply, reason):
+    log = pending
+    events = []
+    store = QueryMemoryStores(Scripted(reply), log.profiles,
+                              events=lambda *a, **k: events.append((a, k))).for_user("a")
+    await store.update_from_compression("a", log)
+    assert events == [(("memory.profile", "deferred"),
+                       {"batch_id": 1, "reason": reason, "failures": 1, "counted": True})]
+    assert f"failure 1 of 3: {reason}" in caplog.text
+    assert ("(RuntimeError)" in caplog.text) == (reason == "unexpected_error")
+    assert "provider exploded" not in caplog.text
+    assert tuple(queued(log)) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_an_unloadable_profile_counts_against_the_batch(pending):
+    log = pending
+    events = []
+    store = QueryMemoryStores(Scripted(), log.profiles,
+                              events=lambda *a, **k: events.append((a, k))).for_user("a")
+    replace_profile(log, {"records": [], "core_ids": []})
+    with pytest.raises(ValueError):     # the compaction check that follows meets the same profile
+        await store.update_from_compression("a", log)
+    assert events[0][1]["reason"] == "profile_unavailable" and tuple(queued(log)) == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_max_failures_is_a_setting(pending):
+    log = pending
+    store = QueryMemoryStores(Scripted(""), log.profiles, settings=MemorySettings(max_failures=1)).for_user("a")
+    await store.update_from_compression("a", log)
+    assert tuple(queued(log)) == (0, 0) and [r["value"] for r in records(log)] == ["I'm Mel."]
 
 
 @pytest.mark.asyncio

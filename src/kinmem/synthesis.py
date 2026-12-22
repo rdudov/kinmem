@@ -11,14 +11,16 @@ import time
 from dataclasses import dataclass
 from datetime import date
 
-from .contracts import (READER, SERVICE, STRONG, WRITER, MemorySettings, ModelCall, ModelGateway, ProfileConflict,
-                        ProfileStore, Today, EventSink, no_events)
+from .contracts import (ARCHIVE_LOOKUP_FAILED, ARCHIVE_OVERLAP, CONFLICT, EMPTY_REPLY, EVICTION_PLAN_UNAVAILABLE,
+                        INVALID_EDIT, PROFILE_CAPACITY, PROFILE_UNAVAILABLE, QUEUE_CHANGED, READER, SERVICE, STRONG,
+                        UNEXPECTED_ERROR, UNPARSABLE, WRITER, MemorySettings, ModelCall, ModelGateway,
+                        ProfileConflict, ProfileStore, Today, EventSink, no_events)
 from .text import MEMORY_START, MEMORY_END, parse_write_reply
 from .provenance import compact_spans, db_source_ids, memory_diagnostics, source_span
 from .profile_eviction import TOPIC_BYTES, TOPICS_PER_LOOKUP, lookup_topics, plan_eviction, topic_id
 from .profile_rows import (EVENTS_SHOWN, SELECTION_PROMPT, ProfileHandles, base_rows, keyword_rows,
                            parse_selection, selection_input)
-from .profile_updates import UPDATE_PROMPT, apply_edits, profile_for_update, update_input
+from .profile_updates import UPDATE_PROMPT, InvalidEdit, apply_edits, profile_for_update, update_input
 
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,26 @@ class EvictionPlanUnavailable(ProfileCapacityError):
 
 class _NoProfile(LookupError):
     """The store holds no profile for this user."""
+
+
+class _BatchFailed(Exception):
+    """A counted failure of the head batch, named by a reason code from kinmem.contracts."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _failure_reason(exc: Exception) -> str:
+    if isinstance(exc, _BatchFailed):
+        return exc.reason
+    if isinstance(exc, InvalidEdit):
+        return f"{INVALID_EDIT}:{exc.check}"
+    if isinstance(exc, EvictionPlanUnavailable):
+        return EVICTION_PLAN_UNAVAILABLE
+    if isinstance(exc, ProfileCapacityError):
+        return PROFILE_CAPACITY
+    return UNEXPECTED_ERROR
 
 
 @dataclass(frozen=True)
@@ -343,6 +365,7 @@ Good summary
             await self.compact_histories()
 
     async def _update_from_compression(self, user_id: str, database) -> None:
+        reason = None
         for _attempt in range(self.PROFILE_CONFLICT_ATTEMPTS):
             load_error = None
             try:
@@ -365,7 +388,7 @@ Good summary
 
             try:
                 if load_error is not None:
-                    raise load_error
+                    raise _BatchFailed(PROFILE_UNAVAILABLE) from load_error
                 if self._capacity_stall == (token, version):
                     raise ProfileCapacityError
                 messages, evidence = update_input(rows["new"], rows["previous"])
@@ -373,42 +396,61 @@ Good summary
                     prepared = await self._prepare_profile_update(user_id, messages, evidence)
                 if database.finish_query_memory_batch(user_id, batch, rows, publish):
                     return
-                # Another worker acknowledged the head, or a source message changed.
+                reason = QUEUE_CHANGED
             except ProfileConflict:
-                pass
-            except ProfileCapacityError as exc:
-                if isinstance(exc, EvictionPlanUnavailable):
-                    reason = "eviction plan unavailable"
-                else:
-                    self._capacity_stall = token, version
-                    reason = "profile capacity"
-                database.defer_query_memory_batch(user_id, token, count_failure=False)
-                logger.warning("Query-memory batch %s deferred: %s", batch["id"], reason)
-                try:
-                    self._events("memory.profile", "deferred", reason=reason, batch_id=batch["id"],
-                                 limit_bytes=self.MAX_ACTIVE_STORE_BYTES)
-                except Exception:
-                    logger.exception("Could not report profile deferral")
-                return
+                reason = CONFLICT
             except Exception as exc:
-                database.defer_query_memory_batch(user_id, token, count_failure=True)
-                logger.warning("Query-memory batch %s deferral requested (count_failure=True): %s",
-                               batch["id"], type(exc).__name__)
+                if type(exc) is ProfileCapacityError:
+                    # Retries of this batch skip the model while the profile stays the same.
+                    self._capacity_stall = token, version
+                self._failed(user_id, database, batch, rows, exc)
                 return
-        # The profile or the queue kept changing under this worker: no failure of the batch.
+        # Prepared again on fresh data each time and still overtaken. Not the batch's fault,
+        # so no failure is counted and it is never dropped for this; the host sees the event.
         database.defer_query_memory_batch(user_id, token, count_failure=False)
-        logger.warning("Query-memory batch %s deferred: profile kept changing during preparation", batch["id"])
+        logger.warning("Query-memory batch %s deferred: %s %d times in a row", batch["id"], reason,
+                       self.PROFILE_CONFLICT_ATTEMPTS)
+        self._report("deferred", batch_id=batch["id"], reason=reason, failures=batch["failures"], counted=False)
+
+    def _failed(self, user_id: str, database, batch, rows, exc: Exception) -> None:
+        """Count a failure of the head batch: defer it, or drop it unwritten at max_failures."""
+        reason = _failure_reason(exc)
+        detail = f" ({type(exc).__name__})" if reason == UNEXPECTED_ERROR else ""
+        failures = batch["failures"] + 1
+        if failures < self.settings.max_failures:
+            database.defer_query_memory_batch(user_id, batch["token"], count_failure=True)
+            logger.warning("Query-memory batch %s deferred, failure %d of %d: %s%s", batch["id"], failures,
+                           self.settings.max_failures, reason, detail)
+            self._report("deferred", batch_id=batch["id"], reason=reason, failures=failures, counted=True)
+            return
+        # Acknowledge without publishing. If the head moved or its messages changed, it is no
+        # longer the batch that failed: leave it for the next call to prepare.
+        if not database.finish_query_memory_batch(user_id, batch, rows, lambda: None):
+            return
+        message_ids = [row["id"] for row in rows["new"] if row is not None]
+        logger.warning("Query-memory batch %s dropped after %d failures: %s%s; messages %s", batch["id"],
+                       failures, reason, detail, message_ids)
+        self._report("dropped", batch_id=batch["id"], reason=reason, failures=failures, message_ids=message_ids)
+
+    def _report(self, event: str, **fields) -> None:
+        try:
+            self._events("memory.profile", event, **fields)
+        except Exception:
+            logger.exception("Could not report a memory.profile event")
 
     async def _prepare_profile_update(self, user_id, messages, evidence):
         index = self._stored_payload.get("archive_topics", [])
         restored = {}
         if index:
-            topic_ids, _ = await lookup_topics(self.gateway, user_id, messages, index)
-            restored = self._read_topics(topic_ids, index)
+            try:
+                topic_ids, _ = await lookup_topics(self.gateway, user_id, messages, index)
+                restored = self._read_topics(topic_ids, index)
+            except Exception as exc:
+                raise _BatchFailed(ARCHIVE_LOOKUP_FAILED) from exc
         records, tracks = self._with_topics(restored, self.records, self.tracks)
         if (len(records) != len(self.records) + sum(len(topic["records"]) for topic in restored.values())
                 or len(tracks) != len(self.tracks) + sum(len(topic["tracks"]) for topic in restored.values())):
-            raise ValueError("archive overlaps active profile")
+            raise _BatchFailed(ARCHIVE_OVERLAP)
         rows = None
         if self.settings.profile_row_selection:
             rows = await self._select_profile_rows(user_id, messages, records, tracks)
@@ -424,7 +466,13 @@ Good summary
             user_id=user_id, model_class=WRITER, max_tokens=self.PROFILE_WRITER_MAX_TOKENS,
             timeout=self.PROFILE_WRITER_TIMEOUT,
         ))
-        response, repaired = handles.translate(parse_write_reply(call.content), back)
+        if not (call.content or "").strip():
+            raise _BatchFailed(EMPTY_REPLY)
+        try:
+            reply = parse_write_reply(call.content)
+        except ValueError as exc:
+            raise _BatchFailed(UNPARSABLE) from exc
+        response, repaired = handles.translate(reply, back)
         if repaired:
             logger.info("Query-memory profile update: %d handle(s) one letter off restored", repaired)
         proposal = apply_edits(response, records, tracks, self.core_ids, evidence, self.MAX_COMPACT_EVENT_CHARS)

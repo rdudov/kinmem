@@ -157,11 +157,12 @@ async def after_turn(uid, committed_history):
   If the profile changed since it was read, `publish` raises `ProfileConflict`, the
   transaction rolls back and the batch is prepared again on the fresh profile. After
   three such conflicts in one call the head is deferred without counting a failure.
-  The host owns the retry interval, failure accounting and any
-  decision to park a batch. The SQLite example retries the same head after
-  300 seconds, with no attempt limit. Repeated failures can block later writes
-  for this user indefinitely. Monitor failure counts, queue age and
-  [capacity deferrals](MECHANISM.md#when-writes-stop).
+  Any other failure is counted: the library defers the head with
+  `count_failure=True`, and at `MemorySettings.max_failures` (3) it acknowledges the
+  head through `finish_query_memory_batch` without writing anything, so later
+  batches proceed. The host stores only `failures` and its retry time; the SQLite
+  example retries after 300 seconds. Watch the `deferred` and `dropped` events
+  described in [When a batch fails](MECHANISM.md#when-a-batch-fails).
 - If the live window needs a missing prefix before replying, provide
   `ContextSource` and call `await compressor.prepare_context(uid, source, question)`.
   It returns the visible messages and summary from your `context_window`, unchanged.

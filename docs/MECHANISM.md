@@ -65,27 +65,58 @@ separate 8,000-byte limits. Original records remain in the archive.
 
 For long stories, compaction can summarize older events while retaining source links
 and the eight latest events. It has a separate 90% trigger. If the protected profile
-cannot fit, the write is deferred. Monitor the queue and inspect the cause. The archive
-can grow even when the active profile stays small.
+cannot fit, the batch fails with `profile_capacity` and is eventually dropped; see
+[When a batch fails](#when-a-batch-fails). The archive can grow even when the active
+profile stays small.
 
-## When writes stop
+## When a batch fails
+
+A batch that cannot be written is deferred and tried again after the host's retry
+interval. After `MemorySettings.max_failures` counted failures (3 by default) the
+library acknowledges it without writing: the batch's facts never reach the profile,
+and the queue moves on to the next batch. The original messages stay in the host's
+log. Failures belong to a batch: a batch published after some failures takes its
+count with it, and the next one starts from zero.
+
+Each step is logged at WARNING by `kinmem.synthesis` with batch and message IDs,
+never message text, and reported to an event sink passed as `events=`:
+
+- `("memory.profile", "deferred")` with `batch_id`, `reason`, `failures` (the count
+  after this attempt) and `counted`;
+- `("memory.profile", "dropped")` with `batch_id`, `reason` (of the last failure),
+  `failures` and `message_ids` of the batch's new messages.
+
+`reason` is one of the constants in `kinmem.contracts`:
+
+| Code | Counted | Meaning |
+| --- | --- | --- |
+| `empty_reply` | yes | The writer returned nothing (refusal, timeout, reasoning used the whole budget). |
+| `unparsable` | yes | The writer's reply is not one JSON object. |
+| `invalid_edit:<check>` | yes | An edit failed validation; `<check>` is one of `kinmem.profile_updates.INVALID_EDIT_CHECKS`. |
+| `archive_lookup_failed` | yes | The archive topic lookup reply was unusable, or the topics could not be read. |
+| `archive_overlap` | yes | A restored archive topic repeats rows of the active profile. |
+| `profile_capacity` | yes | The update does not fit the active profile, even after eviction. |
+| `eviction_plan_unavailable` | yes | Space was needed and the eviction plan failed. |
+| `profile_unavailable` | yes | The stored profile could not be loaded. |
+| `unexpected_error` | yes | Any other exception; its class name is logged. |
+| `conflict` | no | Another writer changed the profile during preparation. |
+| `queue_changed` | no | The head was acknowledged elsewhere or a source message changed. |
+
+A conflict is not the batch's fault, so it never counts and never drops a batch. The
+batch is prepared again on fresh data. After three conflicts in a row within one call
+(`QueryMemorySynthesizer.PROFILE_CONFLICT_ATTEMPTS`) the head is deferred without a
+counted failure, with a WARNING and a `deferred` event with `counted` false. An ordinary
+race, such as a compaction finishing during preparation, resolves on the second
+attempt. Each attempt is a new paid model call, so persistent contention is reported
+rather than retried without end.
 
 Corrections and linked historical records can accumulate until the active profile
-cannot fit another update. Retrying alone may never clear the queue. An event sink
-passed as `events=` receives `("memory.profile", "deferred")` with `batch_id`,
-`limit_bytes` and `reason`. The host is asked to defer without counting a failed
-attempt in both cases.
-
-- `profile capacity` means the update could not fit. The same profile handle
-  skips further model calls for this batch while its profile snapshot is unchanged.
-  Check the protected records and compaction status on a copy. Preserve the queue,
-  profile, archive and originals together. Resume after an authorized change
-  creates space and verify that the head is acknowledged.
-- `eviction plan unavailable` means planning failed when space was required.
-  Check the underlying error before retrying. This case is not memoized.
-
-There is no automatic expiration of protected records. The library cannot choose
-which personal history the host may remove.
+cannot fit another update. Then every batch fails with `profile_capacity`: the same
+profile handle calls the writer once per batch and skips the model on retries while
+the profile is unchanged, then drops the batch. The queue keeps moving, but new facts
+are lost until space is made. Watch for `profile_capacity`. There is no automatic
+expiration of protected records. The library cannot choose which personal history the
+host may remove.
 
 ## Reading for one reply
 

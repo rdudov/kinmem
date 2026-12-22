@@ -148,7 +148,8 @@ async def test_l1_goes_through_the_gateway():
 def test_the_default_configuration_is_the_measured_route():
     """docs/MODELS.md "Match the measured routing choices": no switch is needed to get it."""
     assert MODEL_CLASSES == {SERVICE, WRITER, READER, STRONG}
-    assert asdict(MemorySettings()) == {"raw_history_input_tokens": 100_000, "profile_row_selection": False}
+    assert asdict(MemorySettings()) == {"raw_history_input_tokens": 100_000, "profile_row_selection": False,
+                                         "max_failures": 3}
 
 
 @pytest.mark.asyncio
@@ -207,7 +208,7 @@ def test_writer_rejects_reserved_boundaries():
     for boundary in (MEMORY_START, MEMORY_END):
         edit = {"action": "add_record", "subject": "User", "field": "note",
                 "text": f"prefix {boundary} suffix", "sources": ["db:1"]}
-        with pytest.raises(ValueError, match="reserved memory boundary"):
+        with pytest.raises(ValueError, match="reserved_boundary"):
             apply_edits({"edits": [edit]}, {"core": {}}, {}, ["core"], {"db:1": "2026-03-01"}, 200)
 
 

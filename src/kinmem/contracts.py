@@ -72,15 +72,17 @@ class BatchQueue(Protocol):
     def next_query_memory_batch(self, user_id: str):
         """Return (batch, {"new": rows, "previous": rows}) for the ready FIFO head, or None.
 
-        The batch carries `id` and a stable unique `token`. Rows are read from the log now,
+        The batch carries `id`, a stable unique `token` and its counted `failures`. Rows are read from the log now,
         in queued order, with `id`, `timestamp`, `role`, `content`, `memory_context_only` and
         `reply_to`; a deleted message is None. Return None while the head is deferred.
         """
 
     def defer_query_memory_batch(self, user_id: str, token: str, *, count_failure: bool = True) -> None:
-        """Request a deferral. The host owns retries and any terminal policy.
+        """Make the head not ready until the host's retry time; add 1 to its `failures` if count_failure.
 
-        Count a failure only when count_failure is true.
+        The host stores only `failures` and the retry time. The library decides when a
+        batch is given up: it then acknowledges it through finish_query_memory_batch
+        with a `publish` that writes nothing.
         """
 
     def finish_query_memory_batch(self, user_id: str, batch, rows, publish: Callable[[], None]) -> bool:
@@ -173,6 +175,8 @@ class MemorySettings:
     # The writer's row-selection call (memory_profile_select). Off (default, as measured): the
     # writer sees the whole profile.
     profile_row_selection: bool = False
+    # Counted failures after which a queued batch is dropped unwritten (event "memory.profile"/"dropped").
+    max_failures: int = 3
 
 
 @dataclass(frozen=True)
@@ -186,6 +190,22 @@ class WindowSettings:
 
 Today = Callable[[], date]
 EventSink = Callable[..., Any]   # (component, event, **fields)
+
+# Why a queued batch was not written: the `reason` of the "memory.profile" events
+# "deferred" and "dropped" and of their log lines. An invalid edit list is reported as
+# f"{INVALID_EDIT}:{check}" with a check from kinmem.profile_updates.INVALID_EDIT_CHECKS.
+EMPTY_REPLY = "empty_reply"                              # the writer returned nothing
+UNPARSABLE = "unparsable"                                # the writer's reply is not one JSON object
+INVALID_EDIT = "invalid_edit"                            # an edit failed validation
+ARCHIVE_LOOKUP_FAILED = "archive_lookup_failed"          # archive topic lookup or read failed
+ARCHIVE_OVERLAP = "archive_overlap"                      # a restored topic repeats active rows
+PROFILE_CAPACITY = "profile_capacity"                    # the update does not fit the active profile
+EVICTION_PLAN_UNAVAILABLE = "eviction_plan_unavailable"  # space was needed and planning failed
+PROFILE_UNAVAILABLE = "profile_unavailable"              # the stored profile could not be loaded
+UNEXPECTED_ERROR = "unexpected_error"                    # any other exception (class name is logged)
+# Not counted as failures: the batch is prepared again on fresh data.
+CONFLICT = "conflict"                                    # another writer changed the profile (version check)
+QUEUE_CHANGED = "queue_changed"                          # the head moved or a source message changed
 
 
 def no_events(*_args, **_fields) -> None:

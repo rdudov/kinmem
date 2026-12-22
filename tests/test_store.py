@@ -171,7 +171,8 @@ async def test_compaction_during_batch_preparation_neither_loses_nor_fails_the_b
 
 
 @pytest.mark.asyncio
-async def test_a_profile_that_keeps_changing_defers_without_a_failure(host, caplog):
+async def test_a_profile_that_keeps_changing_is_reported_but_never_counted_or_dropped(host, caplog):
+    """External run, 2044 G.1: conflicts with another writer must not use up the batch's failures."""
     log = queue_one_batch(host)
 
     async def rewrite(_n):
@@ -179,10 +180,22 @@ async def test_a_profile_that_keeps_changing_defers_without_a_failure(host, capl
         log.profiles.save_profile("a", payload, version)
 
     writer = Writer(during=rewrite)
-    store = QueryMemoryStores(writer, log.profiles).for_user("a")
-    await store.update_from_compression("a", log)
-    assert writer.calls == store.PROFILE_CONFLICT_ATTEMPTS
-    assert queue_state(log) == (1, 0) and log.next_query_memory_batch("a") is None
+    events = []
+    store = QueryMemoryStores(writer, log.profiles, events=lambda *a, **k: events.append((a, k))).for_user("a")
+    rounds = store.settings.max_failures + 1
+    for _ in range(rounds):
+        with log.db:
+            log.db.execute("UPDATE batches SET retry_after=0")
+        await store.update_from_compression("a", log)
+        assert queue_state(log) == (1, 0) and log.next_query_memory_batch("a") is None
+    assert writer.calls == rounds * store.PROFILE_CONFLICT_ATTEMPTS
     assert [r["id"] for r in log.profiles.load_profile("a")[0]["records"]] == ["intro"]
-    assert "kept changing" in caplog.text
+    assert events == [(("memory.profile", "deferred"),
+                       {"batch_id": 1, "reason": "conflict", "failures": 0, "counted": False})] * rounds
+    assert caplog.text.count("deferred: conflict 3 times in a row") == rounds
+    writer.during = None
+    with log.db:
+        log.db.execute("UPDATE batches SET retry_after=0")
+    await store.update_from_compression("a", log)
+    assert queue_state(log) == (0, 0)
     log.db.close()

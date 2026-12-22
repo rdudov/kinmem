@@ -32,7 +32,7 @@ The gateway can inspect `call.purpose` to distinguish `memory_archive_lookup`
 (`SERVICE` before a write) from `memory_profile_select` (optional `WRITER`
 row selection). Archive lookup and profile edits accept a complete JSON object
 either bare or inside a single Markdown code fence with an optional `json` tag.
-A blank or invalid archive reply defers the update. A successful lookup can
+A blank or invalid archive reply is a failed attempt of the batch (`archive_lookup_failed`). A successful lookup can
 explicitly return `{"archive_topic_ids":[]}` when no archive data is needed.
 
 ## Evaluate before switching models

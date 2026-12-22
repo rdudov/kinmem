@@ -38,6 +38,30 @@ every breaking change is listed here.
   batch again on the fresh profile instead of counting a failure. Compaction and
   updates of one handle no longer overlap, and writes from other processes are
   caught by the version check.
+- A batch that keeps failing is dropped by the library instead of being retried
+  forever. After `MemorySettings.max_failures` counted failures (default 3) the
+  head is acknowledged through `finish_query_memory_batch` with a `publish` that
+  writes nothing, logged at WARNING and reported as `("memory.profile", "dropped")`
+  with `batch_id`, `failures`, `reason` and `message_ids`. Hosts no longer own a
+  terminal policy; they store `failures` and a retry time. Remove any parking or
+  attempt limit of your own.
+  - A full profile (`profile_capacity`) and a failed eviction plan now count as
+    failures, so a full profile no longer stops the queue. Its batches are dropped
+    and their facts are lost from the profile until space is made.
+  - Conflicts with another writer still never count. Three in a row within one
+    call are now reported as a `deferred` event with reason `conflict`.
+  - The `("memory.profile", "deferred")` event now accompanies every deferral and
+    carries `batch_id`, `reason`, `failures` and `counted`. `limit_bytes` is gone.
+  - Log lines and events carry machine reason codes instead of exception class
+    names: the constants in `kinmem.contracts` (`empty_reply`, `unparsable`,
+    `invalid_edit:<check>`, `archive_lookup_failed`, `archive_overlap`,
+    `profile_capacity`, `eviction_plan_unavailable`, `profile_unavailable`,
+    `unexpected_error`, `conflict`, `queue_changed`). Old reasons with spaces
+    (`profile capacity`, `eviction plan unavailable`) are gone.
+  - `apply_edits` raises `kinmem.profile_updates.InvalidEdit` (a `ValueError`)
+    whose `check` names the failed check, instead of free-text `ValueError`s. An
+    unknown `correct_event` or `remove_event` target is now `unknown_event`
+    instead of a `KeyError`.
 
 - One configuration. The defaults are now the measured route, and the switches
   between routes are gone:
