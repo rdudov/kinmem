@@ -9,5 +9,9 @@ dist/
 *.db
 *.sqlite*
 *.json
+!benchmark/results/**/*.json
 *.lock
 *.py[cod]
+
+# Benchmark artifacts of a local run (the published record under benchmark/results is tracked).
+/.bench/

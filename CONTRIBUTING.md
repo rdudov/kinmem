@@ -23,5 +23,11 @@ you ran and their limits. An offline fixture can check plumbing, but cannot
 establish model quality. Document changes to stored data and upgrade implications.
 Use focused commits and explain any public API change in the pull request.
 
+The benchmark lives in [`benchmark/`](benchmark/README.md) and is not part of the package:
+its dependencies are its own and the wheel does not contain it. Run its offline smoke and
+`python -m pytest benchmark/tests` after changing the harness, the dataset or anything the
+measurement depends on, and read [`benchmark/METHOD.md`](benchmark/METHOD.md) before quoting
+a number from it.
+
 Be considerate and specific in reviews. Discuss the code and leave room for
 different levels of experience. For security concerns use [private reporting](SECURITY.md).

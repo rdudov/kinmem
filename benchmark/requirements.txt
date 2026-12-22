@@ -1,0 +1,9 @@
+# The benchmark harness only. The kinmem package itself has no runtime dependencies;
+# nothing here is installed with it, and `benchmark/` is not part of the wheel.
+# Install the package under test beside these: `pip install -e . -r benchmark/requirements.txt`.
+httpx>=0.27
+numpy>=1.26
+matplotlib>=3.8          # bench.report charts
+snowballstemmer>=2.2     # plain_fts stemming
+pytest>=8.0
+pytest-asyncio>=0.24

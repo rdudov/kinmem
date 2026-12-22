@@ -8,8 +8,14 @@ after 375, 944 and 1,396 messages (4, 34 and 42 probes respectively).
 This is a measurement of the **original application**, before the memory code was
 extracted. Kinmem now uses English prompts, different attachment markers, structured
 label matching for archive grouping and Unicode terms in its optional row retrieval
-fallback. Neither the extracted package nor another language has been evaluated on
-this benchmark. The dataset and individual outputs are not distributed here.
+fallback.
+
+An English run of the extracted package was made on 22 December 2026 and is recorded,
+with its own findings and limits, in
+[`benchmark/results/en-2026-12-22`](../benchmark/results/en-2026-12-22/README.md); it is not
+summarised here. The conversation, the probes and the harness are in
+[`benchmark/`](../benchmark/README.md), and the method behind every number on this page is
+[`benchmark/METHOD.md`](../benchmark/METHOD.md). Individual model outputs are not distributed.
 
 ## Nine approaches
 

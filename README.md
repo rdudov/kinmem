@@ -79,7 +79,8 @@ This small sample cannot establish equal performance.
 The comparison measures the system before extraction into this English package. Recall
 itself used another **48,807** input tokens per question on average, plus separate
 background writes. See the [full table, latency and limitations](docs/BENCHMARK.md)
-before budgeting for a deployment. The dataset is not included.
+before budgeting for a deployment. The conversation, the probes, the harness and the method
+are in [`benchmark/`](benchmark/README.md), so the measurement can be read and repeated.
 
 ## What to expect from this alpha
 

@@ -1,0 +1,1635 @@
+{
+  "run": {
+    "protocol": "pierre",
+    "window": 30,
+    "systems": [
+      "ours",
+      "full",
+      "no_memory",
+      "window",
+      "compressed",
+      "plain_search",
+      "plain_fts",
+      "emb_rag",
+      "emb_facts"
+    ],
+    "models": {
+      "cheap": "openai:gemini/gemini-3.1-flash-lite",
+      "writer": "openai:deepseek/deepseek-flash",
+      "raw_compact": "openai:gemini/gemini-4-hydrogen",
+      "compaction": "openai:gemini/gemini-4-neon",
+      "answer": "openai:gemini/gemini-4-neon",
+      "judge": "openai:z-ai/glm-5.4",
+      "judge2": "openai:deepseek/deepseek-v4-pro"
+    },
+    "checkpoints": {
+      "C1": "2026-02-28T23:59:59+03:00",
+      "C2": "2026-07-31T23:59:59+03:00",
+      "C3": "2026-11-30T23:59:59+03:00"
+    },
+    "probes": 80,
+    "user_turns_at_c3": 710
+  },
+  "systems": {
+    "ours": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.7312,
+        "judge2": 0.7562
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.6667,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.625,
+          "judge2": 0.625
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.8,
+          "judge2": 0.85
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.75,
+          "judge2": 0.8194
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.9375,
+          "judge2": 0.9375
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.75,
+          "judge2": 0.75
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.625,
+          "judge2": 0.75
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.7794,
+          "judge2": 0.7941
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.7024,
+          "judge2": 0.7262
+        }
+      },
+      "judge_agreement": {
+        "exact": 67,
+        "of": 80,
+        "rate": 0.8375
+      },
+      "hallucinations": {
+        "judge1": 2
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 3,
+        "spurious": 3
+      },
+      "evidence_in_block": 58,
+      "evidence_in_context": 62,
+      "tokens": {
+        "answer_input_per_probe": 6596.5,
+        "answer_output_per_probe": 1976.2,
+        "recall_input_per_probe": 56638.6,
+        "write_input_per_user_turn": 8413.7,
+        "memory_block_tokens_median": 4114.5
+      },
+      "by_phase": {
+        "answer": {
+          "input": 527718,
+          "output": 158095,
+          "calls": 80
+        },
+        "checkpoint": {
+          "input": 4225484,
+          "output": 628374,
+          "calls": 237
+        },
+        "ingest": {
+          "input": 1748222,
+          "output": 485674,
+          "calls": 1000
+        },
+        "judge": {
+          "input": 229564,
+          "output": 56147,
+          "calls": 160
+        },
+        "recall": {
+          "input": 4531085,
+          "output": 65291,
+          "calls": 248
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 2833.2,
+        "p95": 27749.9,
+        "n": 1719
+      },
+      "recall_ms": {
+        "p50": 12778.4,
+        "p95": 19736.0,
+        "n": 80
+      }
+    },
+    "full": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.8375,
+        "judge2": 0.875
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 1.0,
+          "judge2": 1.0
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 1.0,
+          "judge2": 1.0
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 1.0,
+          "judge2": 1.0
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.8056,
+          "judge2": 0.9167
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.8333,
+          "judge2": 0.6667
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.875,
+          "judge2": 0.875
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.75,
+          "judge2": 0.75
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.875,
+          "judge2": 1.0
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.8382,
+          "judge2": 0.8676
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.8333,
+          "judge2": 0.869
+        }
+      },
+      "judge_agreement": {
+        "exact": 71,
+        "of": 80,
+        "rate": 0.8875
+      },
+      "hallucinations": {
+        "judge1": 3
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 2,
+        "spurious": 0
+      },
+      "evidence_in_block": 76,
+      "evidence_in_context": 76,
+      "tokens": {
+        "answer_input_per_probe": 117366.5,
+        "answer_output_per_probe": 1904.7,
+        "recall_input_per_probe": 0.0,
+        "write_input_per_user_turn": 0.0,
+        "memory_block_tokens_median": 161857.0
+      },
+      "by_phase": {
+        "answer": {
+          "input": 9389322,
+          "output": 152375,
+          "calls": 80
+        },
+        "judge": {
+          "input": 231886,
+          "output": 45394,
+          "calls": 160
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 8581.1,
+        "p95": 33031.2,
+        "n": 240
+      },
+      "recall_ms": {
+        "p50": 4.1,
+        "p95": 4.6,
+        "n": 80
+      }
+    },
+    "no_memory": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.3438,
+        "judge2": 0.35
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.8333,
+          "judge2": 0.6667
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.125,
+          "judge2": 0.125
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.25,
+          "judge2": 0.15
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.0,
+          "judge2": 0.0
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.2639,
+          "judge2": 0.3472
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.3333,
+          "judge2": 0.4167
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.5,
+          "judge2": 0.4375
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.875,
+          "judge2": 0.75
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.0,
+          "judge2": 0.125
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.3382,
+          "judge2": 0.3971
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.381,
+          "judge2": 0.3333
+        }
+      },
+      "judge_agreement": {
+        "exact": 61,
+        "of": 80,
+        "rate": 0.7625
+      },
+      "hallucinations": {
+        "judge1": 3
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 3,
+        "spurious": 12
+      },
+      "evidence_in_block": 0,
+      "evidence_in_context": 0,
+      "tokens": {
+        "answer_input_per_probe": 528.0,
+        "answer_output_per_probe": 1057.5,
+        "recall_input_per_probe": 0.0,
+        "write_input_per_user_turn": 0.0,
+        "memory_block_tokens_median": 0.0
+      },
+      "by_phase": {
+        "answer": {
+          "input": 42237,
+          "output": 84602,
+          "calls": 80
+        },
+        "judge": {
+          "input": 223195,
+          "output": 63660,
+          "calls": 160
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 7045.1,
+        "p95": 22425.7,
+        "n": 156
+      },
+      "recall_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "n": 80
+      }
+    },
+    "window": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.4813,
+        "judge2": 0.4813
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.375,
+          "judge2": 0.25
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.45,
+          "judge2": 0.65
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.5417,
+          "judge2": 0.4861
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.1667,
+          "judge2": 0.3333
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.5625,
+          "judge2": 0.5625
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.5,
+          "judge2": 0.5
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.125,
+          "judge2": 0.125
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.5441,
+          "judge2": 0.5882
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.4643,
+          "judge2": 0.4286
+        }
+      },
+      "judge_agreement": {
+        "exact": 62,
+        "of": 80,
+        "rate": 0.775
+      },
+      "hallucinations": {
+        "judge1": 7
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 2,
+        "spurious": 10
+      },
+      "evidence_in_block": 0,
+      "evidence_in_context": 10,
+      "tokens": {
+        "answer_input_per_probe": 3522.2,
+        "answer_output_per_probe": 1669,
+        "recall_input_per_probe": 0.0,
+        "write_input_per_user_turn": 0.0,
+        "memory_block_tokens_median": 0.0
+      },
+      "by_phase": {
+        "answer": {
+          "input": 281780,
+          "output": 133520,
+          "calls": 80
+        },
+        "judge": {
+          "input": 227199,
+          "output": 71809,
+          "calls": 160
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 3856.7,
+        "p95": 20251.4,
+        "n": 101
+      },
+      "recall_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "n": 80
+      }
+    },
+    "compressed": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.525,
+        "judge2": 0.5062
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.5833,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.375,
+          "judge2": 0.25
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.65,
+          "judge2": 0.6
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.4722,
+          "judge2": 0.5139
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.5,
+          "judge2": 0.3333
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.625,
+          "judge2": 0.625
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.75,
+          "judge2": 0.75
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.25,
+          "judge2": 0.125
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.6324,
+          "judge2": 0.5882
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.4643,
+          "judge2": 0.4762
+        }
+      },
+      "judge_agreement": {
+        "exact": 62,
+        "of": 80,
+        "rate": 0.775
+      },
+      "hallucinations": {
+        "judge1": 3
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 2,
+        "spurious": 11
+      },
+      "evidence_in_block": 6,
+      "evidence_in_context": 14,
+      "tokens": {
+        "answer_input_per_probe": 5254.3,
+        "answer_output_per_probe": 1801.6,
+        "recall_input_per_probe": 0.0,
+        "write_input_per_user_turn": 435.0,
+        "memory_block_tokens_median": 2766.0
+      },
+      "by_phase": {
+        "answer": {
+          "input": 420341,
+          "output": 144125,
+          "calls": 80
+        },
+        "ingest": {
+          "input": 308825,
+          "output": 248541,
+          "calls": 224
+        },
+        "judge": {
+          "input": 226383,
+          "output": 57467,
+          "calls": 160
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 8852.3,
+        "p95": 31254.4,
+        "n": 237
+      },
+      "recall_ms": {
+        "p50": 2.4,
+        "p95": 2.5,
+        "n": 80
+      }
+    },
+    "plain_search": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.5875,
+        "judge2": 0.6062
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.6667,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.6,
+          "judge2": 0.6
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.5972,
+          "judge2": 0.6806
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.3333,
+          "judge2": 0.3333
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.625,
+          "judge2": 0.625
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.875,
+          "judge2": 0.75
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.5,
+          "judge2": 0.625
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.5882,
+          "judge2": 0.6029
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.5952,
+          "judge2": 0.6071
+        }
+      },
+      "judge_agreement": {
+        "exact": 66,
+        "of": 80,
+        "rate": 0.825
+      },
+      "hallucinations": {
+        "judge1": 6
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 2,
+        "spurious": 7
+      },
+      "evidence_in_block": 30,
+      "evidence_in_context": 37,
+      "tokens": {
+        "answer_input_per_probe": 5611.8,
+        "answer_output_per_probe": 2053.2,
+        "recall_input_per_probe": 921.2,
+        "write_input_per_user_turn": 1352.1,
+        "memory_block_tokens_median": 3257.0
+      },
+      "by_phase": {
+        "answer": {
+          "input": 448944,
+          "output": 164259,
+          "calls": 80
+        },
+        "ingest": {
+          "input": 959969,
+          "output": 307643,
+          "calls": 934
+        },
+        "judge": {
+          "input": 229038,
+          "output": 64642,
+          "calls": 160
+        },
+        "recall": {
+          "input": 73694,
+          "output": 6045,
+          "calls": 80
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 9261.0,
+        "p95": 36117.3,
+        "n": 183
+      },
+      "recall_ms": {
+        "p50": 10.4,
+        "p95": 12.5,
+        "n": 80
+      }
+    },
+    "plain_fts": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.5875,
+        "judge2": 0.6125
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.5833,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.375,
+          "judge2": 0.375
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.55,
+          "judge2": 0.55
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.625,
+          "judge2": 0.6806
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.25,
+          "judge2": 0.3333
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.8125,
+          "judge2": 0.8125
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.875,
+          "judge2": 0.875
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.25,
+          "judge2": 0.375
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.6471,
+          "judge2": 0.6618
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.5714,
+          "judge2": 0.5952
+        }
+      },
+      "judge_agreement": {
+        "exact": 66,
+        "of": 80,
+        "rate": 0.825
+      },
+      "hallucinations": {
+        "judge1": 8
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 2,
+        "spurious": 7
+      },
+      "evidence_in_block": 29,
+      "evidence_in_context": 36,
+      "tokens": {
+        "answer_input_per_probe": 6076.6,
+        "answer_output_per_probe": 1968.4,
+        "recall_input_per_probe": 921.2,
+        "write_input_per_user_turn": 1352.1,
+        "memory_block_tokens_median": 3737.5
+      },
+      "by_phase": {
+        "answer": {
+          "input": 486130,
+          "output": 157473,
+          "calls": 80
+        },
+        "ingest": {
+          "input": 959969,
+          "output": 307643,
+          "calls": 934
+        },
+        "judge": {
+          "input": 228905,
+          "output": 61739,
+          "calls": 160
+        },
+        "recall": {
+          "input": 73694,
+          "output": 6045,
+          "calls": 80
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 8714.6,
+        "p95": 35478.4,
+        "n": 183
+      },
+      "recall_ms": {
+        "p50": 7.5,
+        "p95": 10.2,
+        "n": 80
+      }
+    },
+    "emb_rag": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.6438,
+        "judge2": 0.6062
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.625,
+          "judge2": 0.625
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.6,
+          "judge2": 0.55
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 1.0,
+          "judge2": 1.0
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.6667,
+          "judge2": 0.6389
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.5833,
+          "judge2": 0.3333
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.6875,
+          "judge2": 0.6875
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.625,
+          "judge2": 0.625
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.5,
+          "judge2": 0.125
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.6765,
+          "judge2": 0.6765
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.631,
+          "judge2": 0.5952
+        }
+      },
+      "judge_agreement": {
+        "exact": 67,
+        "of": 80,
+        "rate": 0.8375
+      },
+      "hallucinations": {
+        "judge1": 5
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 2,
+        "spurious": 8
+      },
+      "evidence_in_block": 38,
+      "evidence_in_context": 45,
+      "tokens": {
+        "answer_input_per_probe": 6684.2,
+        "answer_output_per_probe": 2043.2,
+        "recall_input_per_probe": 0.0,
+        "write_input_per_user_turn": 435.0,
+        "memory_block_tokens_median": 4335.5
+      },
+      "by_phase": {
+        "answer": {
+          "input": 534736,
+          "output": 163457,
+          "calls": 80
+        },
+        "ingest": {
+          "input": 308825,
+          "output": 248541,
+          "calls": 224
+        },
+        "judge": {
+          "input": 230752,
+          "output": 66555,
+          "calls": 160
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 8932.4,
+        "p95": 34821.5,
+        "n": 238
+      },
+      "recall_ms": {
+        "p50": 131.0,
+        "p95": 196.0,
+        "n": 80
+      }
+    },
+    "emb_facts": {
+      "answers": 80,
+      "verdicts": {
+        "judge1": 80,
+        "judge2": 80
+      },
+      "means": {
+        "judge1": 0.525,
+        "judge2": 0.5125
+      },
+      "by_category": {
+        "AB": {
+          "n": 6,
+          "judge1": 0.75,
+          "judge2": 0.5
+        },
+        "AT": {
+          "n": 8,
+          "judge1": 0.375,
+          "judge2": 0.25
+        },
+        "CR": {
+          "n": 10,
+          "judge1": 0.6,
+          "judge2": 0.6
+        },
+        "FP": {
+          "n": 2,
+          "judge1": 0.5,
+          "judge2": 0.5
+        },
+        "IM": {
+          "n": 36,
+          "judge1": 0.4583,
+          "judge2": 0.5278
+        },
+        "IN": {
+          "n": 6,
+          "judge1": 0.5,
+          "judge2": 0.3333
+        },
+        "SR": {
+          "n": 8,
+          "judge1": 0.625,
+          "judge2": 0.625
+        },
+        "ST": {
+          "n": 4,
+          "judge1": 0.75,
+          "judge2": 0.75
+        }
+      },
+      "by_checkpoint": {
+        "C1": {
+          "n": 4,
+          "judge1": 0.125,
+          "judge2": 0.0
+        },
+        "C2": {
+          "n": 34,
+          "judge1": 0.6029,
+          "judge2": 0.5882
+        },
+        "C3": {
+          "n": 42,
+          "judge1": 0.5,
+          "judge2": 0.5
+        }
+      },
+      "judge_agreement": {
+        "exact": 62,
+        "of": 80,
+        "rate": 0.775
+      },
+      "hallucinations": {
+        "judge1": 3
+      },
+      "abstentions": {
+        "probes_marked_abstain": 6,
+        "correct": 3,
+        "spurious": 11
+      },
+      "evidence_in_block": 6,
+      "evidence_in_context": 14,
+      "tokens": {
+        "answer_input_per_probe": 5291.3,
+        "answer_output_per_probe": 1810.9,
+        "recall_input_per_probe": 0.0,
+        "write_input_per_user_turn": 2599.8,
+        "memory_block_tokens_median": 2766.0
+      },
+      "by_phase": {
+        "answer": {
+          "input": 423303,
+          "output": 144873,
+          "calls": 80
+        },
+        "ingest": {
+          "input": 1845888,
+          "output": 341957,
+          "calls": 1993
+        },
+        "judge": {
+          "input": 226317,
+          "output": 58308,
+          "calls": 160
+        }
+      },
+      "uncached_latency_ms": {
+        "p50": 1389.1,
+        "p95": 3606.3,
+        "n": 1811
+      },
+      "recall_ms": {
+        "p50": 40.9,
+        "p95": 58.6,
+        "n": 80
+      }
+    }
+  },
+  "comparisons": {
+    "ours_vs_full": {
+      "judge1": {
+        "wins": 10,
+        "losses": 20,
+        "ties": 50,
+        "sign_p": 0.098737,
+        "mean_diff": -0.1063,
+        "boot_ci95": [
+          -0.1938,
+          -0.0187
+        ]
+      },
+      "judge2": {
+        "wins": 4,
+        "losses": 16,
+        "ties": 60,
+        "sign_p": 0.011818,
+        "mean_diff": -0.1188,
+        "boot_ci95": [
+          -0.2125,
+          -0.0312
+        ]
+      }
+    },
+    "ours_vs_no_memory": {
+      "judge1": {
+        "wins": 46,
+        "losses": 9,
+        "ties": 25,
+        "sign_p": 0.0,
+        "mean_diff": 0.3875,
+        "boot_ci95": [
+          0.275,
+          0.5
+        ]
+      },
+      "judge2": {
+        "wins": 45,
+        "losses": 6,
+        "ties": 29,
+        "sign_p": 0.0,
+        "mean_diff": 0.4062,
+        "boot_ci95": [
+          0.2812,
+          0.525
+        ]
+      }
+    },
+    "ours_vs_window": {
+      "judge1": {
+        "wins": 34,
+        "losses": 5,
+        "ties": 41,
+        "sign_p": 2e-06,
+        "mean_diff": 0.25,
+        "boot_ci95": [
+          0.1437,
+          0.35
+        ]
+      },
+      "judge2": {
+        "wins": 32,
+        "losses": 5,
+        "ties": 43,
+        "sign_p": 7e-06,
+        "mean_diff": 0.275,
+        "boot_ci95": [
+          0.1688,
+          0.3875
+        ]
+      }
+    },
+    "ours_vs_compressed": {
+      "judge1": {
+        "wins": 31,
+        "losses": 8,
+        "ties": 41,
+        "sign_p": 0.000294,
+        "mean_diff": 0.2062,
+        "boot_ci95": [
+          0.1187,
+          0.3
+        ]
+      },
+      "judge2": {
+        "wins": 29,
+        "losses": 5,
+        "ties": 46,
+        "sign_p": 3.9e-05,
+        "mean_diff": 0.25,
+        "boot_ci95": [
+          0.1437,
+          0.3625
+        ]
+      }
+    },
+    "ours_vs_plain_search": {
+      "judge1": {
+        "wins": 25,
+        "losses": 7,
+        "ties": 48,
+        "sign_p": 0.002102,
+        "mean_diff": 0.1437,
+        "boot_ci95": [
+          0.05,
+          0.2375
+        ]
+      },
+      "judge2": {
+        "wins": 21,
+        "losses": 6,
+        "ties": 53,
+        "sign_p": 0.005925,
+        "mean_diff": 0.15,
+        "boot_ci95": [
+          0.05,
+          0.25
+        ]
+      }
+    },
+    "ours_vs_plain_fts": {
+      "judge1": {
+        "wins": 18,
+        "losses": 4,
+        "ties": 58,
+        "sign_p": 0.004344,
+        "mean_diff": 0.1437,
+        "boot_ci95": [
+          0.0688,
+          0.225
+        ]
+      },
+      "judge2": {
+        "wins": 18,
+        "losses": 5,
+        "ties": 57,
+        "sign_p": 0.010622,
+        "mean_diff": 0.1437,
+        "boot_ci95": [
+          0.05,
+          0.2375
+        ]
+      }
+    },
+    "ours_vs_emb_rag": {
+      "judge1": {
+        "wins": 22,
+        "losses": 11,
+        "ties": 47,
+        "sign_p": 0.080143,
+        "mean_diff": 0.0875,
+        "boot_ci95": [
+          -0.0063,
+          0.1875
+        ]
+      },
+      "judge2": {
+        "wins": 20,
+        "losses": 4,
+        "ties": 56,
+        "sign_p": 0.001544,
+        "mean_diff": 0.15,
+        "boot_ci95": [
+          0.0625,
+          0.2437
+        ]
+      }
+    },
+    "ours_vs_emb_facts": {
+      "judge1": {
+        "wins": 31,
+        "losses": 8,
+        "ties": 41,
+        "sign_p": 0.000294,
+        "mean_diff": 0.2062,
+        "boot_ci95": [
+          0.1125,
+          0.3
+        ]
+      },
+      "judge2": {
+        "wins": 28,
+        "losses": 5,
+        "ties": 47,
+        "sign_p": 6.6e-05,
+        "mean_diff": 0.2438,
+        "boot_ci95": [
+          0.1375,
+          0.3563
+        ]
+      }
+    }
+  },
+  "usage": {
+    "by_role": {
+      "answer (gemini/gemini-4-neon)": {
+        "logical_calls": 720,
+        "actual_requests": 495,
+        "cache_hits": 225,
+        "failed": 0,
+        "input": 11711301,
+        "output": 944740
+      },
+      "cheap (gemini/gemini-3.1-flash-lite)": {
+        "logical_calls": 4296,
+        "actual_requests": 2701,
+        "cache_hits": 1595,
+        "failed": 0,
+        "input": 6022622,
+        "output": 183261
+      },
+      "judge (z-ai/glm-5.4)": {
+        "logical_calls": 720,
+        "actual_requests": 617,
+        "cache_hits": 103,
+        "failed": 0,
+        "input": 884448,
+        "output": 80604
+      },
+      "judge2 (deepseek/deepseek-v4-pro)": {
+        "logical_calls": 759,
+        "actual_requests": 556,
+        "cache_hits": 203,
+        "failed": 39,
+        "input": 795767,
+        "output": 396110
+      },
+      "raw_compact (gemini/gemini-4-hydrogen)": {
+        "logical_calls": 56,
+        "actual_requests": 56,
+        "cache_hits": 0,
+        "failed": 0,
+        "input": 778136,
+        "output": 36867
+      },
+      "writer (deepseek/deepseek-flash)": {
+        "logical_calls": 1602,
+        "actual_requests": 482,
+        "cache_hits": 1120,
+        "failed": 0,
+        "input": 5222532,
+        "output": 1051728
+      }
+    },
+    "note": "logical_calls counts every call the harness made, including application cache hits; actual_requests counts calls that reached the gateway. Input/output tokens are the gateway's own counts for uncached requests and exclude provider-side cache discounts, which this stand does not report. Failed requests are kept, never dropped. The historical character/3 block estimate from the Russian run is NOT included here and is not English API usage.",
+    "full_history_cost": {
+      "answer_input_ratio_full_over_ours": 17.79,
+      "end_to_end_input_full": 9621208,
+      "end_to_end_input_ours": 11262073,
+      "end_to_end_ratio": 0.85
+    }
+  },
+  "integrity": {
+    "failed_attempts_recorded": [
+      {
+        "system": "emb_rag",
+        "stage": "judge2",
+        "count": 1
+      },
+      {
+        "system": "no_memory",
+        "stage": "judge",
+        "count": 42
+      },
+      {
+        "system": "window",
+        "stage": "judge",
+        "count": 59
+      }
+    ],
+    "failed_cells_later_completed": 102,
+    "usage_errors": 39,
+    "empty_or_truncated_answers": 0,
+    "skipped_for_prompt_size": 0,
+    "replay_rows": [
+      [
+        "compressed",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "compressed",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "compressed",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "emb_facts",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "emb_facts",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "emb_facts",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "emb_rag",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "emb_rag",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "emb_rag",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "full",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "full",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "full",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "no_memory",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "no_memory",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "no_memory",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "ours",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "ours",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "ours",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "plain_fts",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "plain_fts",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "plain_fts",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "plain_search",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "plain_search",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "plain_search",
+        "C3",
+        1396,
+        710
+      ],
+      [
+        "window",
+        "C1",
+        375,
+        190
+      ],
+      [
+        "window",
+        "C2",
+        944,
+        480
+      ],
+      [
+        "window",
+        "C3",
+        1396,
+        710
+      ]
+    ],
+    "ours_queue_state": {
+      "C1": {
+        "pending": 0,
+        "waiting": 0,
+        "dead": 0,
+        "published_unacked": 0,
+        "unreadable": false,
+        "drain_stops": [],
+        "records": 43,
+        "tracks": 7
+      },
+      "C2": {
+        "pending": 0,
+        "waiting": 0,
+        "dead": 2,
+        "published_unacked": 0,
+        "unreadable": false,
+        "drain_stops": [],
+        "records": 128,
+        "tracks": 19
+      },
+      "C3": {
+        "pending": 0,
+        "waiting": 0,
+        "dead": 3,
+        "published_unacked": 0,
+        "unreadable": false,
+        "drain_stops": [],
+        "records": 158,
+        "tracks": 16
+      }
+    },
+    "orphan_judge2_rows": 0
+  },
+  "russian_reference": {
+    "source": "reference/metrics.json shipped with the package",
+    "caveat": "its ours row comes from the s8-ids arm; README line 38 states the ids arm used a predecessor with different prompts and implementation and that its scores cannot be attributed to this wheel. The comparable arm for this wheel is s8-stack: judge1 0.7937, judge2 0.8125.",
+    "systems": {
+      "compressed": {
+        "judge1": 0.50625,
+        "judge2": 0.5,
+        "answer_input_per_probe": 5284.5375
+      },
+      "emb_facts": {
+        "judge1": 0.525,
+        "judge2": 0.5875,
+        "answer_input_per_probe": 5520.1125
+      },
+      "emb_rag": {
+        "judge1": 0.58125,
+        "judge2": 0.61875,
+        "answer_input_per_probe": 6399.125
+      },
+      "full": {
+        "judge1": 0.89375,
+        "judge2": 0.85,
+        "answer_input_per_probe": 120478.0625
+      },
+      "no_memory": {
+        "judge1": 0.3375,
+        "judge2": 0.3125,
+        "answer_input_per_probe": 583.7875
+      },
+      "plain_fts": {
+        "judge1": 0.6375,
+        "judge2": 0.64375,
+        "answer_input_per_probe": 6225.3625
+      },
+      "plain_search": {
+        "judge1": 0.58125,
+        "judge2": 0.5875,
+        "answer_input_per_probe": 5726.875
+      },
+      "window": {
+        "judge1": 0.41875,
+        "judge2": 0.50625,
+        "answer_input_per_probe": 3625.8
+      },
+      "ours": {
+        "judge1": 0.8375,
+        "judge2": 0.8125,
+        "answer_input_per_probe": 6374.7
+      }
+    }
+  }
+}

@@ -7,6 +7,15 @@ every breaking change is listed here.
 
 ### Added
 
+- `benchmark/`: the dataset, the method and the harness behind `docs/BENCHMARK.md`. The
+  conversation (1,396 messages) and its 80 probes in English and Russian with their digests
+  and the record of the translation, `METHOD.md`, the harness `bench/`, `audit.py`, the
+  harness's own tests, and the published English run of 22 December 2026 under
+  `results/en-2026-12-22`. `ours` now runs on kinmem's public API and the reference profile
+  store rather than on the original application, so the published numbers are a record of
+  that run and not a result this harness reproduces. The directory is not part of the wheel
+  and adds no dependency to the package.
+
 - `kinmem.providers`, an optional package with direct DeepSeek, Gemini (native
   `generateContent`) and OpenRouter adapters. Install the `providers` extra (aiohttp);
   the core keeps no runtime dependencies and never imports it.

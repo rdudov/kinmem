@@ -1,0 +1,2 @@
+# The two embedding baselines (emb_rag, emb_facts) only. Install a CPU PyTorch build first.
+sentence-transformers>=3.0
