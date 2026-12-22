@@ -67,7 +67,7 @@ sequenceDiagram
 | # | Step | Method | `purpose` · class | Module |
 | --- | --- | --- | --- | --- |
 | 1 | Keep the recent exchanges; choose the oldest overflowing exchanges | `ContextCompressor.compress_context_background` | — | `l1.py`, `window.py` |
-| 2 | Summarize them (or rewrite the previous summary with them, up to 20 messages) | `_create_level1_aggregate` | `context_compression_l1` · `WRITER` | `l1.py`, `compression_prompts.py` |
+| 2 | Summarize them in one summary; if the previous summary and these together have at most 20 messages, rewrite the previous one instead | `_create_level1_aggregate` | `context_compression_l1` · `WRITER` | `l1.py`, `compression_prompts.py` |
 | 3 | Store the summary, mark the originals, queue their IDs — one transaction | your `save_l1_batch` | — | your code |
 | 4 | Take the queue head; read its rows from the log by ID | `update_from_compression` → your `next_query_memory_batch` | — | `synthesis.py` |
 | 5 | Bring back archive topics the batch may touch | `lookup_topics` | `memory_archive_lookup` · `SERVICE` | `profile_eviction.py` |
@@ -188,7 +188,7 @@ step fails, the block keeps the profile part and `fallback_reason` says what was
 | Limit | Value | Where |
 | --- | --- | --- |
 | Recent window | 8–15 exchanges, soft 20,000 characters; the minimum wins | `WindowSettings` |
-| One summary covers at most | 20 messages before a new one starts | `ContextCompressor.L1_MESSAGES_THRESHOLD` |
+| Extend the previous summary | while it and the new rows have at most 20 messages; otherwise a new summary holds every row of the pass (no upper bound: a long backlog becomes one summary) | `ContextCompressor.L1_MESSAGES_THRESHOLD` |
 | Active profile, write budget | 180,000 UTF-8 bytes | `MAX_ACTIVE_STORE_BYTES` |
 | Active profile, load ceiling | 230,000 bytes | `MAX_ACTIVE_LOAD_BYTES` |
 | Archive moves start / aim for | 80% / 70% of the budget | `PROFILE_EVICTION_TRIGGER`, `HISTORY_COMPACTION_TARGET` |

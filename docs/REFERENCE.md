@@ -336,7 +336,8 @@ class ConversationLog(BatchQueue, Protocol):
 | `save_l1_batch(...)` | In **one transaction**: if `extend`, replace the content of summary `latest["id"]` and set its `messages_count` to `len(new_messages) + len(previous_originals)`, otherwise insert a new summary; mark every row of `new_messages` with that summary's ID; if `update_memory`, append a batch to the user's queue holding the IDs of `new_messages` and of `previous_originals`. **Roll back** if any of `new_messages` is already marked (another worker got there first). Return the summary ID, or a falsy value if nothing was stored. An exception is logged and the rows stay pending. |
 
 `extend` is true when the previous summary and the new rows together have at most 20 messages;
-the new summary then rewrites the previous one from all its originals.
+the new summary then rewrites the previous one from all its originals. Otherwise one new
+summary covers all the new rows, however many the pass selected.
 
 ### `BatchQueue`
 
@@ -518,8 +519,19 @@ can make every read fall back to `raw`; check them before you store a profile. T
 ## Events, logs and reason codes
 
 Pass a callable as `events=` to `QueryMemoryStores` (or `QueryMemorySynthesizer`) and to
-`kinmem.providers.from_env`. It is called as `events(component, event, **fields)`. An
-exception from it is logged and ignored. Events never carry message text.
+`kinmem.providers.from_env`. It is called as `events(component, event, **fields)`. Events
+never carry message text.
+
+**Your callback must not raise.** Only some call sites guard it:
+
+| Event | If your callback raises |
+| --- | --- |
+| `memory.profile`, `kinmem.providers` | Logged and ignored. |
+| `memory.eviction` | The eviction plan counts as failed: the update proceeds only if it still fits, otherwise the attempt fails with `eviction_plan_unavailable` (a counted failure). |
+| `memory.raw_input` | The `memory_raw_compact` call is skipped; `synthesize` returns curated memory only, with `fallback_reason` `"raw_compaction:<Exception>"`. |
+| `memory.synthesis` | The exception propagates out of `synthesize`. |
+
+Catch and log inside the callback if your sink can fail.
 
 | `(component, event)` | Fields | When |
 | --- | --- | --- |

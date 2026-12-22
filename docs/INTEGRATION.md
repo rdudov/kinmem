@@ -84,7 +84,8 @@ compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=sto
   user's ID and a log of another assistant (`PermissionError`). No other profile is ever
   substituted for a missing one.
 - `events=` receives [events](REFERENCE.md#events-logs-and-reason-codes); send at least
-  `("memory.profile", "dropped")` to your monitoring.
+  `("memory.profile", "dropped")` to your monitoring. The callback must not raise: on the read
+  path an exception from it changes or aborts `synthesize`.
 
 ## 6. Write after each turn
 
