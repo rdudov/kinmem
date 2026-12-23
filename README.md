@@ -76,13 +76,14 @@ from kinmem import ContextAssembler
 
 assembler = ContextAssembler(compressor)
 
-async def reply_context(user_id: str, message: dict, committed_history: list[dict]):
+async def reply_context(user_id: str, message: dict):
     # `message` is the user's new message, already in your log (with `_memory_source`).
-    context = await assembler.assemble(user_id, message, committed_history)
+    context = await assembler.assemble(user_id, message)
     return context.text, context.recent    # system-prompt block, turns to show before the message
 ```
 
-- **You pass** the user's new message and the committed conversation before it.
+- **You pass** only the user's new message, stored in your log first. The conversation before
+  it is read from your log.
 - **It does** what the benchmarked `ours` did: keeps the recent turns not covered by a
   summary, adds the five newest summaries, asks a fast model for search phrases and searches
   this user's log itself (your `search_messages`), lets a model choose profile records, story

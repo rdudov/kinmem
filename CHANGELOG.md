@@ -33,8 +33,8 @@ every breaking change is listed here.
   (`kinmem.text.authored_text`, shared with the profile writer).
 - `ContextCompressor(..., events=)`: event `("memory.l1", "backlog")`.
 
-- The reply context out of the box: `ContextAssembler(compressor).assemble(user_id, message,
-  history)` returns what the benchmarked `ours` put before the reply model, now from the
+- The reply context out of the box: `ContextAssembler(compressor).assemble(user_id, message)`
+  returns what the benchmarked `ours` put before the reply model, now from the
   library instead of benchmark code: the recent window, the five newest summaries, a search of
   the user's own conversation and the memory block (`ReplyContext`). Kinmem runs the search
   itself: one `search_keywords` call (`SERVICE`, at most 256 tokens) picks the phrases, the log
@@ -101,6 +101,14 @@ every breaking change is listed here.
   run again. Before, it began restoring and failed with `no such table: kinmem_messages`.
 
 ### Breaking
+
+- `ContextAssembler.assemble`, `window` and `index_message` take only the new message, already
+  stored in the log, and no `history`: the conversation before it is read from the log (the
+  messages of the shown summaries and the unsummarized ones). A message without a valid
+  `_memory_source`, with an id the log does not hold, or whose text differs from its row raises
+  `TurnNotLogged` before any model call; a text string is no longer accepted. For the history
+  the benchmark host passed, the context is the same byte for byte; a host that passed its
+  whole conversation no longer gets messages under older, unshown summaries in `recent`.
 
 - `compress_context_background(user_id, turn)`: store the finished turn (the user's message
   and the reply) in your log first, then pass only that turn. Older unsummarized turns are read

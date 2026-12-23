@@ -197,12 +197,15 @@ from kinmem import ContextAssembler, ContextSettings
 
 assembler = ContextAssembler(compressor, settings=ContextSettings())   # defaults: the measured recipe
 
-async def reply(user_id, message, history):
-    # `message` is the user's new message, already stored, with its `_memory_source`;
-    # `history` is the committed conversation before it, oldest first.
-    context = await assembler.assemble(user_id, message, history)
+async def reply(user_id, message):
+    # `message` is the user's new message, already stored, with its `_memory_source`.
+    # Kinmem reads the conversation before it from your log.
+    context = await assembler.assemble(user_id, message)
     return context.text, context.recent
 ```
+
+A message that is not the row its `_memory_source` names (no id, an id your log does not hold,
+another text) raises `TurnNotLogged` before any model call, as on the write path.
 
 `ReplyContext.text` goes into the system prompt, beside your own instructions; `.recent` are
 the turns shown before the new message. In that order the reply model gets:
@@ -219,16 +222,16 @@ the turns shown before the new message. In that order the reply model gets:
    would lose unsummarized messages, `prepare_context` summarizes them first.
 
 The search behind it: one fast-model call (`search_keywords`, `SERVICE`, ≤256 tokens) reads the
-message and the four turns before it and picks phrases; your `search_messages` returns the
+message and the four logged messages before it and picks phrases; your `search_messages` returns the
 messages whose text or keyword index contains one; Kinmem ranks them and leaves out the turns
 already shown and the message itself. The reader also gets the 60 latest messages
 (`ContextSettings.recent_messages=60`).
 
 The keyword index (`ContextSettings.index_keywords=True`): the phrases picked for a user
-message are stored as its `keywords`, so later searches find it by them. When you pass the
-message to `assemble` as its stored row, this costs no extra call. A user message you store
+message are stored as its `keywords`, so later searches find it by them. On a message passed to
+`assemble` this costs no extra call. A user message you store
 without building a context for it (an import, a replay) is indexed by
-`await assembler.index_message(user_id, message, history)`: one extra `SERVICE` call per
+`await assembler.index_message(user_id, message)`, after it is stored: one extra `SERVICE` call per
 message. `ContextAssembler(compressor, settings=ContextSettings(index_keywords=False))` stores
 nothing and makes `index_message` call no model; new messages are then found by their text
 only.

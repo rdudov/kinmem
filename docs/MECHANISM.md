@@ -192,8 +192,8 @@ sequenceDiagram
     participant GW as Your ModelGateway
     participant PS as ProfileStore
 
-    App->>CA: assemble(user, message, history)
-    CA->>Log: get_l1_aggregates (5 newest), prepare_context → recent window
+    App->>CA: assemble(user, message)
+    CA->>Log: get_l1_aggregates (5 newest), their messages, get_messages_without_aggregate → prepare_context → recent window
     CA->>GW: search_keywords · SERVICE
     CA->>Log: save_message_keywords (the message's keyword index)
     CA->>Log: search_messages, get_recent_messages (60)

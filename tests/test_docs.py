@@ -96,8 +96,7 @@ async def test_readme_and_integration_fragments_run(capsys):
     # README: the reply context.
     await run(readme[1], ns, "README#1")
     message = log.append(USER, "user", "When do I walk?", timestamp="2026-01-09T12:00:00")
-    history = [m for turn in turns for m in turn]
-    text, recent = await ns["reply_context"](USER, message, history)
+    text, recent = await ns["reply_context"](USER, message)
     assert "(memory)" in text and "evening" in text and recent
 
 
@@ -128,7 +127,7 @@ async def test_integration_new_user_binding_and_own_context():
 
     await run(integration[3], ns, "INTEGRATION#3")       # ContextAssembler with ContextSettings
     text, recent = await ns["reply"]("u2", log.append("u2", "user", "What is my name?",
-                                                      timestamp="2026-04-02T09:00:00"), [message])
+                                                      timestamp="2026-04-02T09:00:00"))
     assert "Please call me Sam." in text
 
     await run(integration[4], ns, "INTEGRATION#4")       # advanced: synthesize with own hits

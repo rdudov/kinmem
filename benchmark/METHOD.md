@@ -203,9 +203,11 @@ it now stands. The differences:
   what an application gets from `assemble`, on kinmem's reference `SQLiteConversationLog`. Each
   user turn's search phrases are stored as its keyword index (one cheap `search_keywords` call
   per replayed user turn, as in the published run; `store_turn_keywords = false` turns it off).
-  The replay indexes through `index_message` because probes are asked as text and never written
-  to the log; an application that passes the stored message to `assemble` gets the same index
-  from the reply's own `search_keywords` call.
+  The replay indexes each user turn through `index_message`, because a probe question is not a
+  turn: it is stored in the log only while its context is built (as an application stores a
+  new message before `assemble`) and deleted right after, so later probes and turns never see
+  it. An application that passes each new message to `assemble` gets the same index from the
+  reply's own `search_keywords` call.
   The profile seeding moved into the library as well (`kinmem.ProfileBootstrap`, same prompts
   and steps): on the stub the profile, summaries and marks are identical at every checkpoint.
   The replay passes kinmem only each finished turn after the reply, as an application does.

@@ -80,11 +80,11 @@ async def main():
         # A new message: store it, then build the reply model's context in one call. Kinmem
         # searches this user's log itself and stores the message's search phrases as its index.
         question = log.append(uid, "user", "When is opening night?", timestamp="2026-04-21")
-        reply = await assembler.assemble(uid, question, history)
+        reply = await assembler.assemble(uid, question)
         print(reply.text)
         assert [hit["id"] for hit in reply.hits][0] == history[2]["id"]
         assert f"(db:{history[2]['id']})" in reply.text and "tomorrow" not in reply.text
-        assert "(compressed context)" in reply.text and reply.recent[-1] is history[-1]
+        assert "(compressed context)" in reply.text and reply.recent[-1]["id"] == history[-1]["id"]
         db.close()
 
         # Reopen the database and read only the profile: the saved card alone supplies the date.

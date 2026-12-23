@@ -190,7 +190,8 @@ class Ours(Compressed):
         return "curated"
 
     async def context(self, question, asked_at):
-        reply = await self.assembler.assemble(USER_ID, question, self.conversation.get_conversation_history())
+        with self.logged(question, asked_at) as entry:
+            reply = await self.assembler.assemble(USER_ID, entry)
         if reply.memory is not None:
             synth = self.synth
             for span in reply.memory.provenance:   # which part of memory supplied the text

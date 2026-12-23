@@ -13,17 +13,20 @@ One call, `ContextAssembler.assemble`, returns what goes in front of the reply m
   messages (`SearchableLog.search_messages`), and the 60 latest messages go to the reader
   beside the hits.
 
-A host that builds its own context keeps using `prepare_context` and `synthesize` directly.
+The host stores the new message in its log first and passes only that message. The
+conversation before it is read from the log: the messages the newest summaries cover and those
+no summary covers yet. A host that builds its own context keeps using `prepare_context` and
+`synthesize` directly.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Optional, Union
+from typing import Optional
 
 from .contracts import ContextSettings, SearchableLog, Today
-from .l1 import ContextCompressor
+from .l1 import ContextCompressor, _answers_after_questions, _sha256
 from .search import (FULL_CONTENT_CHARS, RAW_FALLBACK_LIMIT, format_hits, history_search_terms, keyword_index,
                      phrase_order, rank_hits, search_phrases)
 from .synthesis import MemorySynthesisResult
@@ -63,7 +66,7 @@ class ReplyContext:
     """
 
     text: str                                # memory block, then summaries; "" when there is neither
-    recent: list[dict]                       # the host's history entries shown whole, oldest first
+    recent: list[dict]                       # the log's messages shown whole, oldest first, with `_memory_source`
     summary: str                             # the shown summaries, oldest first
     memory: Optional[MemorySynthesisResult]  # None without a profile
     hits: list[dict]                         # the search hits, best first
@@ -71,7 +74,7 @@ class ReplyContext:
 
 
 class _Window:
-    """kinmem.ContextSource over the host's history: newest summaries and the messages they do not cover."""
+    """kinmem.ContextSource over the log: newest summaries and the messages before the new one they do not cover."""
 
     def __init__(self, assembler: "ContextAssembler", history: list[dict]):
         self.assembler = assembler
@@ -108,34 +111,54 @@ class ContextAssembler:
         self.settings = settings or ContextSettings()
         self._today = today or date.today
 
-    def _message(self, user_id: str, message: Union[str, dict]) -> tuple[str, Optional[int]]:
-        if isinstance(message, str):
-            return message, None
-        return str(message.get("content") or ""), source_id(user_id, self.compressor.assistant_id, message)
+    def _logged(self, user_id: str, message: dict) -> tuple[str, int]:
+        """The message's text and log id; `TurnNotLogged` unless it is the row its `_memory_source` names."""
+        self.compressor._check_turn(user_id, [message])
+        return str(message.get("content") or ""), message["_memory_source"]["id"]
 
-    async def window(self, user_id: str, message: Union[str, dict], history: list[dict]) -> tuple[list[dict], str]:
+    def _history(self, user_id: str, message_id: int) -> list[dict]:
+        """The logged conversation before the message, oldest first, each entry bound by `_memory_source`.
+
+        The messages of the newest shown summaries, then those no summary covers, in conversation
+        order, up to the message: what the window is cut from and the search phrases read.
+        """
+        log, assistant_id = self.log, self.compressor.assistant_id
+        summaries = [row for row in log.get_l1_aggregates(user_id, self.settings.summaries) if row["content"]]
+        covered = [row for summary in reversed(summaries) for row in log.get_messages_by_aggregate_id(summary["id"])]
+        rows = covered + _answers_after_questions(log.get_messages_without_aggregate(user_id))
+        at = next((n for n, row in enumerate(rows) if row["id"] == message_id), len(rows))
+        return [{**row, "_memory_source": {"user_id": user_id, "assistant_id": assistant_id, "id": row["id"],
+                                           "sha256": _sha256(str(row["content"]))}}
+                for row in rows[:at]]
+
+    async def window(self, user_id: str, message: dict) -> tuple[list[dict], str]:
         """The recent messages and the summaries' text, as `assemble` puts them before `message`."""
-        text, _ = self._message(user_id, message)
+        user_id = str(user_id)
+        text, message_id = self._logged(user_id, message)
+        return await self._window(user_id, text, self._history(user_id, message_id))
+
+    async def _window(self, user_id: str, text: str, history: list[dict]) -> tuple[list[dict], str]:
         return await self.compressor.prepare_context(user_id, _Window(self, history), text)
 
-    async def assemble(self, user_id: str, message: Union[str, dict], history: list[dict]) -> ReplyContext:
-        """Build the context for the reply to `message`.
+    async def assemble(self, user_id: str, message: dict) -> ReplyContext:
+        """Build the context for the reply to `message`, the user's new message, already in the log.
 
-        `history` is the committed conversation before `message`, oldest first, as the host
-        passes it to `compress_context_background`. `message` is the text, or the host's entry
-        for it with `_memory_source` once it is in the log: that row is then left out of the
-        search and, with `index_keywords`, its search phrases are stored as its keyword index
-        at no extra model call.
+        Pass the host's entry for it with its `_memory_source` (`SQLiteConversationLog.append`
+        returns one); the conversation before it is read from the log. A message without a valid
+        id, with an id the log does not hold, or whose row holds another text raises
+        `TurnNotLogged` before any model call. The message is left out of the search and, with
+        `index_keywords`, its search phrases are stored as its keyword index at no extra model call.
         """
         user_id = str(user_id)
-        text, message_id = self._message(user_id, message)
-        recent, summary = await self.window(user_id, text, history)
+        text, message_id = self._logged(user_id, message)
+        history = self._history(user_id, message_id)
+        recent, summary = await self._window(user_id, text, history)
         assistant_id = self.compressor.assistant_id
         shown = {i for i in (source_id(user_id, assistant_id, m) for m in recent) if i is not None}
-        excluded = shown | ({message_id} if message_id is not None else set())
+        excluded = shown | {message_id}
 
         terms = await search_phrases(self.compressor.gateway, text, history, today=self._today, user_id=user_id)
-        if message_id is not None and self.settings.index_keywords:
+        if self.settings.index_keywords:
             self.log.save_message_keywords(user_id, message_id, keyword_index(terms))
         phrases = phrase_order(terms)
         hits, latest = [], []
@@ -157,28 +180,28 @@ class ContextAssembler:
         block = join_sections(memory_section(body) if body else "", summary_section(summary) if summary else "")
         return ReplyContext(block, recent, summary, memory, hits, tuple(dict.fromkeys(cited)))
 
-    def _latest(self, user_id: str, message_id: Optional[int], shown: set[int]) -> list[dict]:
+    def _latest(self, user_id: str, message_id: int, shown: set[int]) -> list[dict]:
         """The latest messages, oldest first, minus file bodies, the message itself and those shown whole."""
         limit = self.settings.recent_messages
         if limit <= 0:
             return []
-        rows = self.log.get_recent_messages(user_id, limit + (message_id is not None))
+        rows = self.log.get_recent_messages(user_id, limit + 1)
         rows = [row for row in rows if row["id"] != message_id][:limit]
         return [{**row, "content": str(row.get("content") or "")[:FULL_CONTENT_CHARS]} for row in reversed(rows)
                 if FILE_START not in str(row.get("content") or "") and row["id"] not in shown]
 
-    async def index_message(self, user_id: str, message: dict, history: list[dict]) -> None:
+    async def index_message(self, user_id: str, message: dict) -> None:
         """Store a user message's search phrases as its keyword index: one SERVICE call.
 
-        For a user message the host does not call `assemble` for. Nothing happens, and no model
-        is called, when `index_keywords` is off, the message is not the user's, or it has no
-        durable `_memory_source` in this log. `history` is the conversation before it.
+        For a user message, already in the log, the host does not call `assemble` for; the
+        conversation before it is read from the log. A message that is not its logged row raises
+        `TurnNotLogged`, as in `assemble`. Nothing else happens, and no model is called, when
+        `index_keywords` is off or the message is not the user's.
         """
         user_id = str(user_id)
+        text, message_id = self._logged(user_id, message)
         if not self.settings.index_keywords or message.get("role") != "user":
             return
-        text, message_id = self._message(user_id, message)
-        if message_id is None:
-            return
+        history = self._history(user_id, message_id)
         terms = await search_phrases(self.compressor.gateway, text, history, today=self._today, user_id=user_id)
         self.log.save_message_keywords(user_id, message_id, keyword_index(terms))

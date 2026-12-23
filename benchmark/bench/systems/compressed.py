@@ -7,15 +7,20 @@ Base of `plain_search`, `plain_fts`, `emb_rag`, `emb_facts` and `ours`:
   gets that turn (the messages since the previous call) and turns the oldest turns that left
   the window into a dated L1 summary (the `writer` role), where a chat service would schedule
   it after each completed turn;
-* at answer time `ContextAssembler.window` returns what goes into the prompt: the five
-  newest summaries and the recent messages they do not cover (the window `ours` gets from
-  `ContextAssembler.assemble`).
+* at answer time the question is stored in the log as the user's new message, as a chat
+  service stores it before building the reply's context, and `ContextAssembler.window`
+  returns what goes into the prompt: the five newest summaries and the recent messages they
+  do not cover (the window `ours` gets from `ContextAssembler.assemble`). Questions are
+  probes, not part of the conversation: the row is deleted once the window is built, so the
+  next question and the replay never see it.
 
 The recent messages chosen this way replace the harness's fixed window in the answer frame
 (MemoryBlock.window).
 """
 
 from __future__ import annotations
+
+from contextlib import contextmanager
 
 from kinmem import ContextAssembler, ContextCompressor, ContextSettings
 from kinmem.assembly import join_sections, summary_section
@@ -48,13 +53,12 @@ class Compressed(System):
         return None
 
     async def ingest(self, message):
-        before = self.conversation.get_conversation_history()
         entry = self.conversation.add(self.log.add(message.role, message.text, message.ts))
         self.turn.append(entry)
         row = entry["id"]
         if self.store_turn_keywords:
             # kinmem's keyword index of a user turn (one SERVICE call; off with store_turn_keywords=false).
-            await self.assembler.index_message(USER_ID, entry, before)
+            await self.assembler.index_message(USER_ID, entry)
         self.row_to_msg[row] = message.id
         self.messages.append(message)
         await self.after_insert(message, row)
@@ -98,9 +102,19 @@ class Compressed(System):
         """The memory block of the system (none for `compressed`)."""
         return "", []
 
+    @contextmanager
+    def logged(self, question: str, asked_at):
+        """The question as the user's new message in the log, deleted again on exit."""
+        entry = self.log.add("user", question, asked_at)
+        try:
+            yield entry
+        finally:
+            self.log.remove(entry["id"])
+
     async def context(self, question: str, asked_at) -> tuple[str, list[str], list[dict]]:
         """The block, its cited dataset ids and the recent messages: kinmem's window plus this system's memory."""
-        recent, summary = await self.assembler.window(USER_ID, question, self.conversation.get_conversation_history())
+        with self.logged(question, asked_at) as entry:
+            recent, summary = await self.assembler.window(USER_ID, entry)
         text, ids = await self.memory(question, asked_at, recent)
         return join_sections(text, summary_section(summary) if summary else ""), ids, recent
 

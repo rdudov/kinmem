@@ -7,7 +7,7 @@ that host for a replay, built on the library's own reference parts:
   queue, search, keyword index) in one SQLite database per system and run, on the replay
   clock, with the profiles (`kinmem.SQLiteProfileStore`) on the same connection, so a
   profile write and its queue acknowledgment commit together;
-* `Conversation`: the live history the window is cut from;
+* `Conversation`: the live history the `plain_search` baseline picks its phrases from;
 * `Gateway`: `kinmem.ModelGateway` over the harness client, one role per model class.
 
 What is measured for `ours` (window, five summaries, search phrases, ranking and excerpts,
@@ -111,6 +111,11 @@ class ChatLog(SQLiteConversationLog):
     def add(self, role: str, content: str, ts: datetime) -> dict:
         """Store one replayed message; its history entry is bound to the row."""
         return self.append(USER_ID, role, content, timestamp=ts.isoformat())
+
+    def remove(self, row_id: int) -> None:
+        """Delete a probe question's row; the next message reuses its id, as if it was never stored."""
+        with transaction(self.db):
+            self.db.execute("DELETE FROM kinmem_messages WHERE id=?", (row_id,))
 
     def head(self, user_id: str = USER_ID) -> dict | None:
         return self._head(user_id)

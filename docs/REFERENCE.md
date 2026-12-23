@@ -29,16 +29,19 @@ The runnable programs are [`examples/quickstart.py`](../examples/quickstart.py),
 ```python
 ContextAssembler(compressor: ContextCompressor, *, settings: ContextSettings | None = None,
                  today: Callable[[], date] | None = None)
-async assemble(user_id: str, message: str | dict, history: list[dict]) -> ReplyContext
-async window(user_id: str, message: str | dict, history: list[dict]) -> tuple[list[dict], str]
-async index_message(user_id: str, message: dict, history: list[dict]) -> None
+async assemble(user_id: str, message: dict) -> ReplyContext
+async window(user_id: str, message: dict) -> tuple[list[dict], str]
+async index_message(user_id: str, message: dict) -> None
 ```
 
 The reply model's context, assembled as the benchmarked `ours` was. The compressor's log must
-implement [`SearchableLog`](#searchablelog). `history` is the committed conversation before
-`message`, oldest first ([history items](#history-items)). `assemble`:
+implement [`SearchableLog`](#searchablelog). `message` is the [history item](#history-items) of
+the user's new message, already stored in the log; a message that is not the row it names
+raises `TurnNotLogged` before any model call. The conversation before it is read from the log:
+the messages of the newest `ContextSettings.summaries` summaries, then the unsummarized ones
+(`get_messages_without_aggregate`), up to `message`. `assemble`:
 
-1. `window`: `compressor.prepare_context` over `history`, with the newest
+1. `window`: `compressor.prepare_context` over that conversation, with the newest
    `ContextSettings.summaries` summaries; messages those summaries cover leave the window.
 2. One `search_keywords` call picks search phrases; `search_messages` finds the user's
    messages; Kinmem ranks them (`kinmem.search.rank_hits`: both roles, every match, rows shown
@@ -49,10 +52,9 @@ implement [`SearchableLog`](#searchablelog). `history` is the committed conversa
 4. `ReplyContext.text` = the `(memory)` block, a blank line, the `(compressed context)` block of
    summaries; either is left out when empty.
 
-`message` may be the text or the history item of its stored row; with a stored row and
-`index_keywords`, the phrases of step 2 are stored as that message's keyword index: the same
+With `index_keywords`, the phrases of step 2 are stored as that message's keyword index: the same
 call with the same inputs `index_message` would make, so an answered turn costs no extra call. `index_message` indexes a user message you do not build a context for: one
-`search_keywords` call, none when `index_keywords` is off or the item has no durable source.
+`search_keywords` call, none when `index_keywords` is off or the message is not the user's.
 
 ```python
 @dataclass(frozen=True)
@@ -568,8 +570,8 @@ user message and the assistant messages that follow it.
 
 ### History items
 
-What you pass to `compress_context_background` (the turn) and return from
-`ContextSource.get_conversation_history`:
+What you pass to `compress_context_background` (the turn) and to `ContextAssembler` (the new
+message), and return from `ContextSource.get_conversation_history`:
 
 ```python
 {"role": "user" | "assistant", "content": str,
