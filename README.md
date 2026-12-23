@@ -65,10 +65,9 @@ writes the reply to the user. For another provider, implement `ModelGateway`: on
 
 ## Set up
 
-Your application keeps its chat, its database and its model provider. Kinmem makes no second
-copy of the messages: it reads each one where your application stored it, and saves the
-summaries and user profiles it builds in the same database
-([Storage](https://github.com/rdudov/kinmem/blob/main/docs/STORAGE.md)).
+Keep your existing chat database and model provider. Kinmem reads messages directly from your
+chat log without making a second copy. It stores summaries and user profiles in the same
+database ([Storage](https://github.com/rdudov/kinmem/blob/main/docs/STORAGE.md)).
 
 ```python
 import sqlite3
@@ -146,9 +145,8 @@ async def answer(user_id, message):
     return reply_text
 ```
 
-Months later, Sam's memory already holds the two events from the top of this page: in April
-Sam was selling the sofa because of a move to Porto, and in May the move fell through and Sam
-decided to stay in Leeds. In August, in your async code:
+Back to the sofa. By August, Kinmem has saved two events from Sam's earlier messages. In April,
+Sam planned to move to Porto. In May, the move fell through.
 
 ```python
 # User: "Do you remember why we were selling the sofa?"
@@ -160,9 +158,8 @@ print(reply_text)
 #             In May the move fell through, and you decided to stay in Leeds."
 ```
 
-For this question, `context.text` includes both events, April and May, with the IDs of the
-messages they came from. `context.recent` holds only the latest turns of the conversation,
-which no longer reach back to April or May.
+Here, `context.text` brings back the April plan and the May cancellation. Both are too old to
+appear in `context.recent`, which contains the latest turns.
 
 - Pass what `log.append` returned. A message that is not stored in the log raises
   `kinmem.TurnNotLogged`, and nothing is done.

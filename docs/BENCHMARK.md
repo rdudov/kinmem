@@ -14,9 +14,10 @@ counts come from the English run.
 The approaches in the chart, top to bottom: the entire history up to the probe in the prompt;
 Kinmem (profile, stories and conversation search, assembled by `ContextAssembler`); SQLite
 full-text search; vector search over messages; extracted facts with embeddings; a rolling
-summary. A seventh approach, keyword search, is left out of the chart because its result is
-close to full-text search: it scored 59.1% with 5,612 answer-input tokens per probe. All but
-the entire history also show the same recent window.
+summary. All but the entire history also show the same recent window.
+
+We also tested keyword search (not shown). It scored 59.1% and used 5,612 input tokens per
+question for the answer model.
 
 Every system started from empty storage. Kinmem's first profile was built after the first
 three weeks of the conversation (96 messages, 48 from the user) by its initial load,
