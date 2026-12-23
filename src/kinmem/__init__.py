@@ -12,7 +12,7 @@ from .assembly import ContextAssembler, ReplyContext
 from .bootstrap import BootstrapPlan, BootstrapSettings, ProfileBootstrap
 from .contracts import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, BatchQueue, ContextSettings, ContextSource,
                         ConversationLog, MemorySettings, ModelCall, ModelGateway, ModelReply, ProfileConflict,
-                        ProfileStore, SearchableLog, WindowSettings)
+                        ProfileStore, SearchableLog, TurnNotLogged, WindowSettings)
 from .l1 import ContextCompressor
 from .sqlite_log import SQLiteConversationLog
 from .sqlite_store import SQLiteProfileStore
@@ -24,5 +24,5 @@ __all__ = [
     "EvictionPlanUnavailable", "MODEL_CLASSES", "MemorySettings", "MemorySynthesisResult", "ModelCall",
     "ModelGateway", "ModelReply", "ProfileBootstrap", "ProfileCapacityError", "ProfileConflict", "ProfileStore", "QueryMemoryStores",
     "QueryMemorySynthesizer", "READER", "ReplyContext", "SERVICE", "SQLiteConversationLog", "SQLiteProfileStore",
-    "STRONG", "SearchableLog", "WRITER", "WindowSettings",
+    "STRONG", "SearchableLog", "TurnNotLogged", "WRITER", "WindowSettings",
 ]

@@ -137,6 +137,12 @@ class SQLiteConversationLog:
         return self._rows(f"SELECT {MESSAGE_COLUMNS} FROM kinmem_messages WHERE assistant_id=? AND user_id=? "
                           "AND aggregate_id IS NULL ORDER BY id", *self._key(user_id))
 
+    def get_messages_by_ids(self, user_id, ids):
+        ids = list(ids)
+        return [row for chunk in (ids[n:n + 500] for n in range(0, len(ids), 500)) for row in self._rows(
+            f"SELECT {MESSAGE_COLUMNS} FROM kinmem_messages WHERE assistant_id=? AND user_id=? "
+            f"AND id IN ({','.join('?' * len(chunk))})", *self._key(user_id), *chunk)]
+
     def get_latest_l1_aggregate(self, user_id):
         return next(iter(self.get_l1_aggregates(user_id, 1)), None)
 

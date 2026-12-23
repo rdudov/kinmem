@@ -5,18 +5,22 @@ import hashlib
 import logging
 from datetime import datetime
 from weakref import WeakValueDictionary
-from typing import Callable, Dict, List, Optional
+from typing import Awaitable, Callable, Dict, List, Optional
 
 from .compression_prompts import (
     LEVEL1_COMPRESS_SYSTEM_PROMPT,
     LEVEL1_COMPRESS_USER_PROMPT,
 )
-from .contracts import (WRITER, ContextSource, ConversationLog, EventSink, ModelCall, ModelGateway, WindowSettings,
-                        no_events)
+from .contracts import (WRITER, ContextSource, ConversationLog, EventSink, ModelCall, ModelGateway, TurnNotLogged,
+                        WindowSettings, no_events)
 from .text import PERSISTED_FILE_BLOCK, embedded_image_notice, redact_embedded_image_data
 from .window import filter_history_by_limits, source_id
 
 logger = logging.getLogger(__name__)
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _answers_after_questions(rows: List[Dict]) -> List[Dict]:
@@ -47,9 +51,6 @@ class ContextCompressor:
         self._events = events or no_events
         # Users whose initial load (kinmem.bootstrap) holds their lock: a reply never waits for it.
         self._bootstrapping: set[str] = set()
-        # Passed texts that differ from their log rows, by user and row id, kept in this process
-        # until the row can no longer enter an L1 request: the passed text is what is summarized.
-        self._diverged: Dict[str, Dict[int, str]] = {}
         # A callable so the host can keep reading its own live settings.
         self._window = window if callable(window) else (lambda: window or WindowSettings())
 
@@ -72,66 +73,45 @@ class ContextCompressor:
             logger.exception("Event handler failed")
 
     def _pending_snapshot(self, user_id: str, passed: List[Dict]) -> List[Dict]:
-        """The unsummarized rows of the log, in conversation order, with the passed messages' own text.
+        """The unsummarized rows of the log, in conversation order, up to the newest passed id.
 
         `passed` is what the host handed in: the turn, or more of the conversation. A passed
-        message with a valid `_memory_source` stands for the unsummarized log row with that id,
-        with its passed text; if the row holds a different text, `source_mismatch` is reported
-        (id and both sha256) and the passed text is kept and summarized whenever that row is,
-        also in a later call. Rows up to the
-        newest such id are taken; without one (the turn is not in the log yet), every
-        unsummarized row is. An answer may be stored after the next question:
-        a log row answering an earlier question (`reply_to`) follows that question's exchange,
-        and the passed rows keep their passed order, as one block where the first of them stands.
+        message counts through its valid `_memory_source`; rows up to the newest such id are
+        taken, and without one, every unsummarized row is. An answer may be stored after the
+        next question: a log row answering an earlier question (`reply_to`) follows that
+        question's exchange, and the passed rows keep their passed order, as one block where
+        the first of them stands.
         """
         logged = _answers_after_questions(self.database_manager.get_messages_without_aggregate(user_id))
         rows = {r['id']: r for r in logged}
-        diverged = self._diverged.get(user_id, {})
-        bound = []
-        for message in passed:
-            message_id = source_id(user_id, self.assistant_id, message)
-            if message_id is None:
-                continue
-            row = rows.get(message_id)
-            stored = row is not None and hashlib.sha256(row['content'].encode()).hexdigest()
-            if stored and stored != message['_memory_source']['sha256']:
-                # The passed text is the source; the row with this id is marked as processed.
-                logger.warning('Message %s differs from its log row; summarizing the passed text', message_id)
-                self._report('source_mismatch', message_id=message_id,
-                             passed_sha256=message['_memory_source']['sha256'], stored_sha256=stored)
-                diverged = self._diverged.setdefault(user_id, diverged)
-                diverged[message_id] = message['content']
-            bound.append((message_id, message))
-        logged = self._with_passed_texts(user_id, logged)
+        bound = [i for i in (source_id(user_id, self.assistant_id, m) for m in passed) if i is not None]
         if not bound:
             return logged
-        horizon = max(message_id for message_id, _ in bound)
+        horizon = max(bound)
         ordered = [row for row in logged if row['id'] <= horizon]
-        texts = {}
-        for message_id, message in bound:
-            texts.setdefault(message_id, message['content'])
-        live = [{**rows[i], 'content': text} for i, text in texts.items() if i in rows]
+        live = [rows[i] for i in dict.fromkeys(bound) if i in rows]
         if not live:
             return []
-        at = next(n for n, row in enumerate(ordered) if row['id'] in texts)
-        rest = [row for row in ordered if row['id'] not in texts]
+        ids = {row['id'] for row in live}
+        at = next(n for n, row in enumerate(ordered) if row['id'] in ids)
+        rest = [row for row in ordered if row['id'] not in ids]
         return [*rest[:at], *live, *rest[at:]]
 
-    def _with_passed_texts(self, user_id: str, rows: List[Dict]) -> List[Dict]:
-        diverged = self._diverged.get(user_id, {})
-        return [{**row, 'content': diverged[row['id']]} if row['id'] in diverged else row for row in rows]
-
-    def _forget_passed_texts(self, user_id: str, summarized: List[Dict], extendable: bool) -> None:
-        """Drop kept texts of rows that no later L1 request can contain."""
-        diverged = self._diverged.get(user_id)
-        if not diverged or not summarized:
-            return
-        keep = {row['id'] for row in summarized} if extendable else set()
-        last = max(row['id'] for row in summarized)
-        for message_id in [i for i in diverged if i <= last and i not in keep]:
-            del diverged[message_id]
-        if not diverged:
-            del self._diverged[user_id]
+    def _check_turn(self, user_id: str, turn: List[Dict]) -> None:
+        """Raise `TurnNotLogged` unless every passed message is the row of this log its id names."""
+        sources = [message.get('_memory_source') or {} for message in turn]
+        for index, source in enumerate(sources):
+            if (source.get('search_only') or source.get('id') is None or source.get('user_id') != str(user_id)
+                    or source.get('assistant_id') != self.assistant_id):
+                raise TurnNotLogged('no_id', index)
+        ids = [source['id'] for source in sources]
+        stored = {row['id']: row['content'] for row in self.database_manager.get_messages_by_ids(user_id, ids)}
+        for index, (message_id, message) in enumerate(zip(ids, turn)):
+            if message_id not in stored:
+                raise TurnNotLogged('no_row', index, message_id)
+            passed = _sha256(message.get('content', ''))
+            if not passed == sources[index].get('sha256') == _sha256(stored[message_id]):
+                raise TurnNotLogged('text_differs', index, message_id)
 
     def _exchanges(self, rows: List[Dict]) -> int:
         return sum(row['role'] == 'user' for row in rows)
@@ -175,12 +155,19 @@ class ContextCompressor:
                     visible, summary = context_manager.context_window(user_id, current_message, history)
         return visible, summary
 
-    async def compress_context_background(self, user_id: str, turn: List[Dict]) -> None:
+    def compress_context_background(self, user_id: str, turn: List[Dict]) -> Awaitable[None]:
         """Compress one small complete prefix of the unsummarized conversation after a turn.
 
-        `turn` is the user's message and the reply, as the assistant saw them, each with its
-        `_memory_source` once it is in the log. Older unsummarized turns are read from the log.
+        `turn` is the user's message and the reply, as the assistant saw them, already stored
+        in the log, each with its `_memory_source`. Older unsummarized turns are read from the log.
+        A message without a valid id, with an id the log does not hold, or whose row holds
+        another text raises `TurnNotLogged` here, at the call, before any work is scheduled.
+        Returns the work to await or run as a background task; it never raises.
         """
+        self._check_turn(user_id, turn)
+        return self._compress(user_id, turn)
+
+    async def _compress(self, user_id: str, turn: List[Dict]) -> None:
         try:
             async with self._lock(user_id):
                 messages = await self._find_messages_to_compress(user_id, turn)
@@ -246,9 +233,9 @@ class ContextCompressor:
                           + len(messages_to_compress) <= self.L1_MESSAGES_THRESHOLD)
             existing_messages = []
             if extend:
-                existing_messages = self._with_passed_texts(user_id, self.database_manager.get_messages_by_aggregate_id(
+                existing_messages = self.database_manager.get_messages_by_aggregate_id(
                     existing_aggregate['id']
-                ))
+                )
                 if len(existing_messages) != existing_aggregate['messages_count']:
                     logger.warning('Incomplete L1 originals for %s; retaining previous summary', user_id)
                     return None
@@ -293,8 +280,6 @@ class ContextCompressor:
             )
             if not aggregate_id:
                 logger.warning('L1 batch not committed for %s; sources remain retryable', user_id)
-            else:
-                self._forget_passed_texts(user_id, all_messages, len(all_messages) < self.L1_MESSAGES_THRESHOLD)
 
             return aggregate_id
 

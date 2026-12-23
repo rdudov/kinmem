@@ -95,12 +95,29 @@ class BatchQueue(Protocol):
         """
 
 
+class TurnNotLogged(ValueError):
+    """A message passed to `compress_context_background` is not the row of the log it names.
+
+    `reason` is `no_id` (no valid `_memory_source` of this user and assistant), `no_row` (no
+    row with that id) or `text_differs` (the row holds another text); `index` is the message's
+    position in the turn, `message_id` its id (None for `no_id`).
+    """
+
+    def __init__(self, reason: str, index: int, message_id: Optional[int] = None):
+        super().__init__(f"turn message {index}: {reason}" + (f" (id {message_id})" if message_id is not None else "")
+                         + "; store the turn in the log before the call and pass each message with its _memory_source")
+        self.reason, self.index, self.message_id = reason, index, message_id
+
+
 class ConversationLog(BatchQueue, Protocol):
     """What L1 compression needs from the host's message store."""
 
     assistant_id: str
 
     def get_messages_without_aggregate(self, user_id: str) -> list[dict]: ...
+
+    def get_messages_by_ids(self, user_id: str, ids: list[int]) -> list[dict]:
+        """The user's rows with these ids, summarized or not, in any order; an unknown id is left out."""
 
     def get_latest_l1_aggregate(self, user_id: str) -> Optional[dict]: ...
 

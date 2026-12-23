@@ -18,8 +18,7 @@ every breaking change is listed here.
   continues without repeating a request. A step whose reply stays unusable after one retry
   stops the load with `RuntimeError` and stores no profile (the benchmark seed skipped it). `create_profile` is documented as storing only the
   given JSON.
-- `ContextCompressor(..., events=)`: events `("memory.l1", "backlog")` and
-  `("memory.l1", "source_mismatch")`.
+- `ContextCompressor(..., events=)`: event `("memory.l1", "backlog")`.
 
 - The reply context out of the box: `ContextAssembler(compressor).assemble(user_id, message,
   history)` returns what the benchmarked `ours` put before the reply model, now from the
@@ -80,14 +79,18 @@ every breaking change is listed here.
 
 ### Breaking
 
-- `compress_context_background(user_id, turn)`: pass only the finished turn (the user's
-  message and the reply), stored in your log first if you can. Older unsummarized turns are
-  read from the log; a row is marked only through a valid id passed with it, and its passed text
-  is what is summarized, also when the log holds another text under that id (then
-  `source_mismatch` with both sha256); a turn without ids no longer blocks compression (the log's
-  unsummarized rows are taken); a late answer is ordered after its question by `reply_to`.
-  Passing the whole conversation still works. The parameter was renamed from
-  `last_context_messages`.
+- `compress_context_background(user_id, turn)`: store the finished turn (the user's message
+  and the reply) in your log first, then pass only that turn. Older unsummarized turns are read
+  from the log; a late answer is ordered after its question by `reply_to`. Passing the whole
+  conversation still works. The parameter was renamed from `last_context_messages`.
+- `compress_context_background` is no longer an `async def`: it checks the turn at the call and
+  raises `TurnNotLogged` (a `ValueError`, new) for a message without a valid `_memory_source`,
+  with an id the log does not hold, or whose text differs from its row; nothing is done then.
+  It returns the work to await or to pass to `asyncio.create_task`; `await
+  compressor.compress_context_background(...)` works as before. Earlier such a turn was
+  skipped silently.
+- `ConversationLog` has a new method `get_messages_by_ids(user_id, ids)` (summarized or not);
+  `SQLiteConversationLog` implements it.
 - A backlog (more than `max_pairs` exchanges to summarize at once: a long history without the
   initial load) is no longer sent in one unbounded `context_compression_l1` call whose writer
   batch the profile writer could read only in part: the background call summarizes the oldest

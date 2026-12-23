@@ -124,23 +124,25 @@ compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=sto
 
 ## 6. Write after each turn
 
-After each turn call `compressor.compress_context_background(user_id, turn)` in a background
-task. `turn` is that turn only: the user's message and the reply as the assistant saw them,
-each with a [`_memory_source`](REFERENCE.md#history-items) once it is in your log. Kinmem
-reads the older unsummarized turns from your log, uses the passed text for the passed rows,
-and marks what it summarizes in your log. The call never raises.
+**First store the turn in your log, then call**
+`asyncio.create_task(compressor.compress_context_background(user_id, turn))`. `turn` is that
+turn only: the user's message and the reply as the assistant saw them, each with its
+[`_memory_source`](REFERENCE.md#history-items). Kinmem reads the older unsummarized turns from
+your log and marks what it summarizes there.
 
-**Store the turn before the call.** Only a row with an id can be marked summarized. Other
-orders lose nothing and summarize nothing twice:
+The call checks the turn at once, before any work is scheduled, and raises
+`kinmem.TurnNotLogged` (a `ValueError`; `reason`, `index`, `message_id`) for a wrong use;
+then nothing is summarized or marked and no model is called. The scheduled work itself never
+raises.
 
-| What is in your log at the call | What Kinmem does |
+| At the call | What Kinmem does |
 | --- | --- |
-| both messages, passed with their `_memory_source` | Reads the unsummarized rows up to the reply. |
-| neither (stored after the call), passed without `_memory_source` | Reads every unsummarized row already in the log; this turn is summarized after a later call. |
-| the message, not yet the reply | Reads up to the message; the reply waits for a later call. |
+| both messages in your log, passed with their `_memory_source` | Reads the unsummarized rows up to the reply. |
+| a message not stored yet, or passed without `_memory_source` (or with one of another user, assistant or a search hit) | Raises, `reason="no_id"`. |
+| an id your log does not hold for this user | Raises, `reason="no_row"`. |
+| a passed text that differs from its row (the SHA-256 of the passed text, of the receipt and of the row must agree) | Raises, `reason="text_differs"`. |
 | the same turn passed twice | Rows already summarized are skipped; the second call usually does nothing. |
 | a reply stored after the next question | Set its `reply_to` to its question: it is summarized right after that question's exchange (otherwise in log order). |
-| a passed text that differs from its row (same id) | Event `("memory.l1", "source_mismatch")` with the id and both sha256. The passed text is what is summarized, also when the row is summarized after a later turn, and the row is marked. Kinmem keeps that text in memory until no summary can include it; after a restart, and for the profile writer (it reads a batch's rows from your log by id), your stored text is used. |
 
 Passing more of the conversation than the turn (the whole window, as earlier versions asked)
 still works.

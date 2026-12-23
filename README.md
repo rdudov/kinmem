@@ -29,21 +29,24 @@ python -m pip install ".[providers]"    # plus the DeepSeek, Gemini and OpenRout
 # Fragment. `log` implements kinmem.SearchableLog over your chat database, or is
 # kinmem.SQLiteConversationLog(connection, "my-bot") if you have none; `connection` is
 # that database, `gateway` is a ModelGateway (see "With real models").
+import asyncio
+
 from kinmem import ContextCompressor, QueryMemoryStores, SQLiteProfileStore
 
 stores = QueryMemoryStores(gateway, SQLiteProfileStore(connection, log.assistant_id))
 compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores)
 
-async def after_turn(user_id: str, turn: list[dict]) -> None:
-    # Run off the reply path, e.g. asyncio.create_task(after_turn(...)). Never raises.
-    await compressor.compress_context_background(user_id, turn)
+def after_turn(user_id: str, turn: list[dict]) -> None:
+    # The turn is already in your log. Checks it here, then runs off the reply path.
+    asyncio.create_task(compressor.compress_context_background(user_id, turn))
 ```
 
 - **You pass** the user ID and this turn only: the user's message and the reply, as the
-  assistant saw them. Store both in your log first: each item then has `role`, `content` and
+  assistant saw them. **Store both in your log first**: each item then has `role`, `content` and
   `_memory_source` (`id` of the message in your log, `user_id`, `assistant_id` and the SHA-256
-  of `content`), and only a row with an id can be marked summarized. Kinmem reads the older
-  unsummarized turns from your log; nothing is lost if you store the turn later.
+  of `content`). A message without it, with an id your log does not hold, or with another text
+  than its row raises `kinmem.TurnNotLogged` at the call, and nothing is done. Kinmem reads the
+  older unsummarized turns from your log.
 - **It does**: when the recent window (8–15 exchanges) overflows, it summarizes the oldest
   exchanges and stores the summary through your `log.save_l1_batch`, which also queues the
   message IDs. Then, on every call, `update_from_compression` takes the oldest queued batch,

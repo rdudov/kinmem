@@ -205,19 +205,22 @@ receives the `memory.l1` [events](#events-logs-and-reason-codes).
 #### `compress_context_background` — after each turn
 
 ```python
-async compress_context_background(user_id: str, turn: list[dict]) -> None
+compress_context_background(user_id: str, turn: list[dict]) -> Awaitable[None]
 ```
 
 `turn` is the turn just finished: the user's message and the reply, oldest first, as the
-assistant saw them, each a [history item](#history-items); `_memory_source` is set for what is
-already in your log. Store both before the call (recommended): only a row with an id can be
-marked summarized. Kinmem reads the older unsummarized turns from the log
-(`get_messages_without_aggregate`), up to the newest valid id passed (all of them when none
-is), takes the passed text for the passed rows and orders the rows as the conversation went:
-a row answering an earlier question (`reply_to`) follows that question's exchange. A passed
-item whose row holds a different text is reported (`source_mismatch`), and its passed text is
-still what is summarized (kept in memory until no summary can include it) and the row is
-marked. Passing more of the conversation than the turn is accepted.
+assistant saw them, each a [history item](#history-items) **already stored in your log**, with
+its `_memory_source`. The call checks the turn before it returns the work and raises
+`TurnNotLogged` (a `ValueError`) for a message without a valid `_memory_source` of this user
+and assistant (`reason="no_id"`, also a `search_only` hit), with an id
+`get_messages_by_ids` does not return (`"no_row"`), or whose text, receipt SHA-256 and row
+text do not agree (`"text_differs"`); `index` and `message_id` name the message. Then nothing
+is summarized or marked and no model is called. Otherwise it returns the work: await it, or
+run it with `asyncio.create_task`. Kinmem reads the older unsummarized turns from the log
+(`get_messages_without_aggregate`), up to the newest id passed, and orders the rows as the
+conversation went: a row answering an earlier question (`reply_to`) follows that question's
+exchange. Rows already summarized (a repeated call) are skipped. Passing more of the
+conversation than the turn is accepted.
 
 If the unsummarized part no longer fits the window, its oldest whole exchanges (at least six
 messages when there are that many, never the newest `min_pairs` exchanges) are summarized
@@ -226,7 +229,7 @@ those would be more than `max_pairs` exchanges (a backlog: a long history and no
 load, or many skipped calls), only the oldest piece that compression after each turn would
 have made is summarized, with a `backlog` event; each later call takes the next one. Then, if
 the user has a profile, `update_from_compression` runs once, whether or not a summary was
-made. **Never raises**: every exception is logged on `kinmem.l1` as
+made. The returned work **never raises**: every exception is logged on `kinmem.l1` as
 `Background compression failed`. Run it off the reply path (for example
 `asyncio.create_task`).
 
@@ -430,6 +433,7 @@ implements all of them on one SQLite database; [Storage](STORAGE.md) describes t
 class ConversationLog(BatchQueue, Protocol):
     assistant_id: str
     def get_messages_without_aggregate(self, user_id: str) -> list[dict]: ...
+    def get_messages_by_ids(self, user_id: str, ids: list[int]) -> list[dict]: ...
     def get_latest_l1_aggregate(self, user_id: str) -> dict | None: ...
     def get_messages_by_aggregate_id(self, aggregate_id: int) -> list[dict]: ...
     def save_l1_batch(self, user_id: str, content: str, new_messages: list[dict], latest, extend: bool, *,
@@ -440,6 +444,7 @@ class ConversationLog(BatchQueue, Protocol):
 | --- | --- |
 | `assistant_id` | The assistant this log belongs to. Must equal the profile store's `assistant_id`. |
 | `get_messages_without_aggregate(user_id)` | All of the user's [log rows](#log-rows) not yet covered by a summary, oldest first. |
+| `get_messages_by_ids(user_id, ids)` | The user's [log rows](#log-rows) with these ids, summarized or not, in any order; leave out an id this user does not have. Used to check the turn passed to `compress_context_background`. |
 | `get_latest_l1_aggregate(user_id)` | The newest summary as a dict with at least `id` and `messages_count`, or None. |
 | `get_messages_by_aggregate_id(aggregate_id)` | The original rows of that summary, oldest first. Summary IDs must be globally unique. |
 | `save_l1_batch(...)` | In **one transaction**: if `extend`, replace the content of summary `latest["id"]` and set its `messages_count` to `len(new_messages) + len(previous_originals)`, otherwise insert a new summary; mark every row of `new_messages` with that summary's ID; if `update_memory`, append a batch to the user's queue holding the IDs of `new_messages` and of `previous_originals`. **Roll back** if any of `new_messages` is already marked (another worker got there first). Return the summary ID, or a falsy value if nothing was stored. An exception is logged and the rows stay pending. |
@@ -569,8 +574,9 @@ What you pass to `compress_context_background` (the turn) and return from
 ```
 
 An item whose `_memory_source` is missing, belongs to another user or assistant, has a
-different hash or is `search_only` is treated as having no durable source. Other keys are
-ignored.
+different hash or is `search_only` is treated as having no durable source: in the turn
+passed to `compress_context_background` that raises `TurnNotLogged`, in a history from
+`get_conversation_history` the item cannot anchor compression. Other keys are ignored.
 
 ### Log rows
 
@@ -649,7 +655,8 @@ can make every read fall back to `raw`; check them before you store a profile. T
 | `EvictionPlanUnavailable` (a `ProfileCapacityError`) | internal | Space was needed and the eviction plan failed. Caught; reported as `eviction_plan_unavailable`. |
 | `kinmem.profile_updates.InvalidEdit` (a `ValueError`) | internal | An edit failed a validation check; `check` names it. Caught; reported as `invalid_edit:<check>`. |
 | `RuntimeError`, `ValueError` | `SQLiteProfileStore(...)` | SQLite older than 3.26, or a connection with `autocommit=False`. |
-| any | your protocols | Errors of your log, queue and store propagate, except inside `compress_context_background`, which logs them. |
+| `TurnNotLogged` (a `ValueError`) | `compress_context_background` | A passed message is not the row of your log it names: `reason` `no_id`, `no_row` or `text_differs`; `index`, `message_id`. Raised at the call; nothing was done. |
+| any | your protocols | Errors of your log, queue and store propagate, except inside the work `compress_context_background` returns, which logs them. |
 
 ## Events, logs and reason codes
 
@@ -676,7 +683,6 @@ Catch and log inside the callback if your sink can fail.
 | `("memory.raw_input", "prepared")` | `memory_source_ids`, `memory_context_sha256`, `fragment_count`, `text_length` | Before the reader call: which rows it will see. |
 | `("memory.synthesis", "prepared")` | `memory_path`, `memory_fallback_reason`, `memory_context_sha256`, `memory_source_ids`, `memory_provenance`, `text_length` | A synthesized read finished (not emitted on the `raw` path). |
 | `("memory.l1", "backlog")` | `pending`, `compressing` | More unsummarized messages than one call should take: `compressing` of the `pending` oldest are summarized now (0 on the reply path). Run `ProfileBootstrap` for a user with a long history. |
-| `("memory.l1", "source_mismatch")` | `message_id`, `passed_sha256`, `stored_sha256` | A passed history item's text differs from its log row; the passed text is summarized and the row is marked. |
 | `("kinmem.providers", "call")` | `provider`, `model`, `reasoning`, `purpose`, `model_class`, `user_id`, `outcome`, `max_tokens`, `finish_reason`, `refused`, `usage`, `latency_ms`, and on failure `error`, `http_status` | Every provider call. `outcome`: `ok`, `empty`, `truncated`, `reasoning_exhausted`, `refused`, `failed`. |
 
 **Reason codes** (`reason` of `deferred` and `dropped`, and of their log lines) are constants
