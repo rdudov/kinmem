@@ -215,8 +215,9 @@ marked summarized. Kinmem reads the older unsummarized turns from the log
 (`get_messages_without_aggregate`), up to the newest valid id passed (all of them when none
 is), takes the passed text for the passed rows and orders the rows as the conversation went:
 a row answering an earlier question (`reply_to`) follows that question's exchange. A passed
-item whose row holds a different text is reported (`source_mismatch`) and that row is used
-like any other log row. Passing more of the conversation than the turn is accepted.
+item whose row holds a different text is reported (`source_mismatch`), and its passed text is
+still what is summarized (kept in memory until no summary can include it) and the row is
+marked. Passing more of the conversation than the turn is accepted.
 
 If the unsummarized part no longer fits the window, its oldest whole exchanges (at least six
 messages when there are that many, never the newest `min_pairs` exchanges) are summarized
@@ -301,7 +302,8 @@ pieces of up to 20 messages / 20,000 characters without queueing writer batches,
 profile from the user's own messages (`memory_backfill_discovery`, `memory_backfill_records`,
 `memory_backfill_tracks`, all `SERVICE`), stores it with `create_profile` and returns it.
 None, with nothing stored, when the history gives no records or no core record. Raises
-`ValueError` if the user already has a profile and `RuntimeError` if a summary was not stored.
+`ValueError` if the user already has a profile and `RuntimeError`, with no profile stored, if
+a summary was not stored or a model reply stayed unusable after one retry.
 `plan` counts the calls without making any: `BootstrapPlan(backlog_messages, summary_calls,
 user_messages, user_chars, discovery_calls, merge_calls, story_calls, concurrency)`,
 `.model_calls`, `.seconds(per_call=10.0)`. `summary_calls` and `discovery_calls` are exact,
@@ -674,7 +676,7 @@ Catch and log inside the callback if your sink can fail.
 | `("memory.raw_input", "prepared")` | `memory_source_ids`, `memory_context_sha256`, `fragment_count`, `text_length` | Before the reader call: which rows it will see. |
 | `("memory.synthesis", "prepared")` | `memory_path`, `memory_fallback_reason`, `memory_context_sha256`, `memory_source_ids`, `memory_provenance`, `text_length` | A synthesized read finished (not emitted on the `raw` path). |
 | `("memory.l1", "backlog")` | `pending`, `compressing` | More unsummarized messages than one call should take: `compressing` of the `pending` oldest are summarized now (0 on the reply path). Run `ProfileBootstrap` for a user with a long history. |
-| `("memory.l1", "source_mismatch")` | `message_id` | A passed history item's text differs from its log row; the row is summarized as stored. |
+| `("memory.l1", "source_mismatch")` | `message_id`, `passed_sha256`, `stored_sha256` | A passed history item's text differs from its log row; the passed text is summarized and the row is marked. |
 | `("kinmem.providers", "call")` | `provider`, `model`, `reasoning`, `purpose`, `model_class`, `user_id`, `outcome`, `max_tokens`, `finish_reason`, `refused`, `usage`, `latency_ms`, and on failure `error`, `http_status` | Every provider call. `outcome`: `ok`, `empty`, `truncated`, `reasoning_exhausted`, `refused`, `failed`. |
 
 **Reason codes** (`reason` of `deferred` and `dropped`, and of their log lines) are constants

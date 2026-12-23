@@ -20,15 +20,26 @@ class Crash(Exception):
 class StubGateway:
     """Scripted SERVICE replies built from the request; records every request."""
 
-    def __init__(self, crash_on_discovery=None):
+    def __init__(self, crash_on_discovery=None, unusable=None, empty_discovery=None):
         self.calls = []
         self.crash_on_discovery = crash_on_discovery
+        # (purpose, n): every reply to the n-th distinct request of that purpose is not JSON.
+        self.unusable = unusable
+        self.empty_discovery = empty_discovery     # n: the n-th discovery request finds nothing
+        self.requests = {}
 
     async def complete(self, call):
         self.calls.append(call)
         if call.purpose == "context_compression_l1":
             return ModelReply("[2026-01-01] summary")
+        seen = self.requests.setdefault(call.purpose, [])
+        if call.prompt not in seen:
+            seen.append(call.prompt)
+        if self.unusable == (call.purpose, seen.index(call.prompt) + 1):
+            return ModelReply("Sorry, the answer was cut off: {\"facts\": [")
         data = json.loads(call.prompt)
+        if call.purpose == "memory_backfill_discovery" and self.empty_discovery == seen.index(call.prompt) + 1:
+            return ModelReply('{"facts": [], "events": []}')
         if call.purpose == "memory_backfill_discovery":
             if sum(c.purpose == call.purpose for c in self.calls) == self.crash_on_discovery:
                 self.crashed = call
@@ -148,3 +159,42 @@ async def test_a_short_history_needs_no_summaries_and_an_empty_log_no_calls():
     history(log, 12)
     plan = ProfileBootstrap(compressor, log.profiles).plan(USER)
     assert (plan.summary_calls, plan.discovery_calls, plan.story_calls) == (0, 1, 1)
+
+
+@pytest.mark.parametrize("unusable", [("memory_backfill_discovery", 3), ("memory_backfill_records", 2),
+                                      ("memory_backfill_tracks", 1)])
+async def test_a_step_without_a_usable_reply_stores_no_profile_and_the_next_run_completes_it(unusable):
+    clean_gateway = StubGateway()
+    clean_log, _stores, clean_compressor = setup(clean_gateway)
+    history(clean_log)
+    expected = await ProfileBootstrap(clean_compressor, clean_log.profiles, settings=SETTINGS).run(USER)
+
+    gateway = StubGateway(unusable=unusable)
+    log, _stores, compressor = setup(gateway)
+    history(log)
+    saved = {}
+    with pytest.raises(RuntimeError, match=unusable[0]):
+        await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS,
+                               save_progress=lambda p: saved.update(json.loads(json.dumps(p)))).run(USER)
+    assert log.profiles.load_profile(USER) is None and saved["replies"]
+    failed = [c for c in gateway.calls if c.purpose == unusable[0]
+              and c.prompt == gateway.requests[unusable[0]][unusable[1] - 1]]
+    assert len(failed) == 2                                    # asked once more, then stopped
+
+    first_run, gateway.calls, gateway.unusable = list(gateway.calls), [], None
+    profile = await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS, progress=saved).run(USER)
+    assert profile == expected and log.profiles.load_profile(USER)[0] == profile
+    answered = {(c.purpose, c.prompt) for c in first_run} - {(c.purpose, c.prompt) for c in failed}
+    assert not answered & {(c.purpose, c.prompt) for c in gateway.calls}
+    assert (failed[0].purpose, failed[0].prompt) in {(c.purpose, c.prompt) for c in gateway.calls}
+
+
+async def test_a_discovery_batch_with_nothing_in_it_is_a_valid_reply():
+    gateway = StubGateway(empty_discovery=3)
+    log, _stores, compressor = setup(gateway)
+    history(log)
+    saved = {}
+    profile = await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS,
+                                     save_progress=lambda p: saved.update(json.loads(json.dumps(p)))).run(USER)
+    assert profile is not None and log.profiles.load_profile(USER)[0] == profile
+    assert {"facts": [], "events": []} in saved["replies"].values()

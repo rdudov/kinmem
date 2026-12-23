@@ -26,6 +26,8 @@ never does) and
    records are dropped) and stores it with `store.create_profile`.
 
 Steps 2-4 use model class `SERVICE` at temperature 0; an unparsable reply is asked once more.
+If the second reply is unusable too, the run stops with RuntimeError and stores no profile: a
+profile without that part of the history would be final, as `run` builds only the first one.
 
 Cost and time. `plan` counts the calls before any is made: `summary_calls` (step 1) and
 `discovery_calls` (step 2) exactly, `merge_calls` as 14 (one per section, exact when no section
@@ -40,7 +42,8 @@ a call, with short messages (100 and 400 characters); 163 and 8 (30 minutes) at 
 already kept up with needs no summary calls.
 
 Resuming. Summaries are stored as they are made, so a run after a failure continues with the
-backlog that is left. Every usable reply of steps 2-4 is put in `progress["replies"]`, keyed
+backlog that is left. Every usable reply of steps 2-4 (an empty list of facts is one) is put
+in `progress["replies"]`, keyed
 by a digest of its request, and `save_progress(progress)` is called after each; pass the saved
 `progress` to the next run and no request whose reply was received is sent again. A message
 that arrived in between changes only the requests that contain it.
@@ -188,7 +191,7 @@ class _Seeder:
         self.progress, self.save_progress = progress, save_progress
         self.calls = 0
 
-    async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int) -> dict | None:
+    async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int) -> dict:
         # A reply already received for exactly this request (an earlier, interrupted run) is reused.
         key = hashlib.sha256(json.dumps([purpose, system_prompt, prompt, max_tokens]).encode()).hexdigest()
         if key in self.replies:
@@ -206,7 +209,7 @@ class _Seeder:
             self.replies[key] = payload
             self.save_progress(self.progress)
             return payload
-        return None
+        raise RuntimeError(f"no usable {purpose} reply after a retry; run the initial load again to continue")
 
     async def build(self, messages: list[dict]) -> dict | None:
         """messages: {"id": "db:<row>", "date": "YYYY-MM-DD", "text"}. Returns a profile or None."""
@@ -227,9 +230,8 @@ class _Seeder:
             async with semaphore:
                 payload = await self.ask(json.dumps({"messages": batch}, ensure_ascii=False), DISCOVERY_PROMPT,
                                          "memory_backfill_discovery", self.settings.discovery_max_tokens)
-            if payload:
-                facts.extend(self._facts(payload.get("facts"), allowed))
-                events.extend(self._events(payload.get("events"), allowed))
+            facts.extend(self._facts(payload.get("facts"), allowed))
+            events.extend(self._events(payload.get("events"), allowed))
 
         tasks = [asyncio.ensure_future(run(batch)) for batch in batches]
         try:
@@ -292,7 +294,7 @@ class _Seeder:
                     {"n": n, "subject": f["subject"], "field": f["field"], "value": f["value"],
                      "status": f["status"], "date": f["dates"][0]} for n, f in enumerate(chunk)]},
                     ensure_ascii=False), RECORDS_PROMPT, "memory_backfill_records", 4_000)
-                for item in (payload or {}).get("records") or []:
+                for item in payload.get("records") or []:
                     if not isinstance(item, dict):
                         continue
                     merged = [chunk[n] for n in item.get("facts") or [] if isinstance(n, int) and 0 <= n < len(chunk)]
@@ -323,7 +325,7 @@ class _Seeder:
                                             ensure_ascii=False),
                                  tracks_prompt(self.settings.max_tracks), "memory_backfill_tracks", 4_000)
         tracks, used = [], set()
-        for item in (payload or {}).get("tracks") or []:
+        for item in payload.get("tracks") or []:
             if not isinstance(item, dict):
                 continue
             chosen = [t for t in item.get("topics") or [] if t in topics and t not in used]
@@ -409,8 +411,9 @@ class ProfileBootstrap:
         """Summarize the backlog, build the profile and store it; return it.
 
         Returns None and stores nothing when the history yields no records or no core
-        record. Raises ValueError if the user already has a profile, and RuntimeError if a
-        summary could not be stored (run again to continue).
+        record. Raises ValueError if the user already has a profile, and RuntimeError, with
+        no profile stored, if a summary could not be stored or a model reply stayed unusable
+        after its retry (run again with the saved `progress` to continue).
         """
         user_id = str(user_id)
         if self.store.load_profile(user_id) is not None:

@@ -15,7 +15,8 @@ every breaking change is listed here.
   user's own messages with `memory_backfill_discovery`, `_records` and `_tracks` calls
   (`SERVICE`). `plan(user_id)` counts the calls before any is made (`BootstrapPlan`, with
   `seconds(per_call)`); every received reply is kept in `progress` so an interrupted load
-  continues without repeating a request. `create_profile` is documented as storing only the
+  continues without repeating a request. A step whose reply stays unusable after one retry
+  stops the load with `RuntimeError` and stores no profile (the benchmark seed skipped it). `create_profile` is documented as storing only the
   given JSON.
 - `ContextCompressor(..., events=)`: events `("memory.l1", "backlog")` and
   `("memory.l1", "source_mismatch")`.
@@ -81,8 +82,9 @@ every breaking change is listed here.
 
 - `compress_context_background(user_id, turn)`: pass only the finished turn (the user's
   message and the reply), stored in your log first if you can. Older unsummarized turns are
-  read from the log; a row is marked only through a valid id whose log text matches the passed
-  text (otherwise `source_mismatch`); a turn without ids no longer blocks compression (the log's
+  read from the log; a row is marked only through a valid id passed with it, and its passed text
+  is what is summarized, also when the log holds another text under that id (then
+  `source_mismatch` with both sha256); a turn without ids no longer blocks compression (the log's
   unsummarized rows are taken); a late answer is ordered after its question by `reply_to`.
   Passing the whole conversation still works. The parameter was renamed from
   `last_context_messages`.

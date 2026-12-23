@@ -3,7 +3,7 @@
 The host passes the turn (the user's message and the reply), with `_memory_source` for what is
 already in its log. Over a long conversation, whatever the order, every message is summarized
 exactly once, in conversation order, only rows with an id are marked, and the summarized text
-is the passed text; a passed text that differs from its row is reported.
+is the passed text, also when it differs from its row (that is reported).
 """
 
 import hashlib
@@ -163,21 +163,36 @@ async def test_old_style_whole_history_still_works():
     r.check(conversation)
 
 
-async def test_passed_text_that_differs_from_the_row_is_reported_and_the_row_is_still_summarized():
+async def test_a_passed_text_that_differs_from_its_row_is_summarized_and_the_row_is_marked():
+    """The passed text is the source: it goes to the L1 request, its row is marked, the event reports both hashes."""
     r = Recorder()
+    prompts = []
+
+    class Recording(L1Gateway):
+        async def complete(self, call):
+            prompts.append(call.prompt)
+            return await super().complete(call)
+
+    r.compressor.gateway = Recording()
     conversation = []
     for n in range(EXCHANGES):
         turn = [r.write("user", say(n), 2 * n), r.write("assistant", "ok " + say(n), 2 * n + 1)]
-        conversation += turn
         if n == 3:
             # The host's receipt is for another text than the one its log holds under that id.
-            edited = "edited " + say(n)
+            stored, edited = turn[0]["content"], "edited " + say(n)
             receipt = dict(turn[0]["_memory_source"], sha256=hashlib.sha256(edited.encode()).hexdigest())
             turn = [{"role": "user", "content": edited, "_memory_source": receipt}, turn[1]]
+        conversation += turn
         await r.after_turn(turn)
-    assert [(a, f) for a, f in r.events if a[1] == "source_mismatch"] == [
-        (("memory.l1", "source_mismatch"), {"message_id": conversation[6]["id"]})]
-    assert all("edited" not in m["content"] for s in r.saved for m in s)
+    row = conversation[6]["_memory_source"]["id"]
+    assert [(a, f) for a, f in r.events if a[1] == "source_mismatch"] == [(
+        ("memory.l1", "source_mismatch"),
+        {"message_id": row, "passed_sha256": conversation[6]["_memory_source"]["sha256"],
+         "stored_sha256": hashlib.sha256(stored.encode()).hexdigest()})]
+    with_row = [p for p in prompts if f"User: {edited}" in p]   # the summary, then each extension of it
+    assert len(with_row) >= 2 and not any(f"User: {stored}" in p for p in prompts)
+    assert row not in r.unmarked()
+    assert not r.compressor._diverged, "the kept text outlived its last possible L1 request"
     r.check(conversation)
 
 

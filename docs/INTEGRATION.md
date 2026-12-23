@@ -66,11 +66,14 @@ profile = await bootstrap.run(user_id)         # stores the profile; None if not
 
 It summarizes the unsummarized history (one `WRITER` call per 20 messages, or per 20,000
 characters of long messages) and builds the profile from the user's own messages with cheap
-`SERVICE` calls (one per 40,000 characters, then up to 15). **It takes time**: about 100
+`SERVICE` calls (one per 40,000 characters, then one per section and per 60 facts of it,
+usually 15). **It takes time**: about 100
 summary calls and 20 minutes at 10 s a call for 2,000 short messages, hours for very long
 histories. While it runs, background compression of that user waits and replies do not
-summarize on their path. A failed run continues where it stopped: summaries stay stored, and
-pass the `progress` your `save_progress` last saved so no received reply is requested again.
+summarize on their path. A failed run (an exception, or `RuntimeError` when a reply stayed
+unusable after one retry) stores no profile and continues where it stopped: summaries stay
+stored, and pass the `progress` your `save_progress` last saved so no received reply is
+requested again.
 Without the initial load, a long history is summarized one turn-sized piece per call (event
 `("memory.l1", "backlog")`) and learned only from the turns after the profile is created.
 
@@ -137,7 +140,7 @@ orders lose nothing and summarize nothing twice:
 | the message, not yet the reply | Reads up to the message; the reply waits for a later call. |
 | the same turn passed twice | Rows already summarized are skipped; the second call usually does nothing. |
 | a reply stored after the next question | Set its `reply_to` to its question: it is summarized right after that question's exchange (otherwise in log order). |
-| a passed text that differs from its row (same id) | Event `("memory.l1", "source_mismatch")`; the row is summarized as stored. |
+| a passed text that differs from its row (same id) | Event `("memory.l1", "source_mismatch")` with the id and both sha256. The passed text is what is summarized, also when the row is summarized after a later turn, and the row is marked. Kinmem keeps that text in memory until no summary can include it; after a restart, and for the profile writer (it reads a batch's rows from your log by id), your stored text is used. |
 
 Passing more of the conversation than the turn (the whole window, as earlier versions asked)
 still works.
