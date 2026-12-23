@@ -11,13 +11,11 @@ know what happened in May. Kinmem keeps a profile of dated facts and stories for
 built from the conversation. Before each reply it gives your model the memory that matters for
 the new message, with the IDs of the messages behind it.
 
-Your application keeps the chat, its database and its model provider. Kinmem stores no copy
-of the messages: it reads them from your database and keeps what it derives from them in
-tables beside them ([Storage](https://github.com/rdudov/kinmem/blob/main/docs/STORAGE.md)).
+[How Kinmem works](https://github.com/rdudov/kinmem/blob/main/docs/MECHANISM.md)
 
 ## Benchmark
 
-![Answer quality and answer-model input per probe of seven memory approaches](https://raw.githubusercontent.com/rdudov/kinmem/main/docs/benchmark.svg)
+![Answer quality and answer-model input per probe of six memory approaches](https://raw.githubusercontent.com/rdudov/kinmem/main/docs/benchmark.svg)
 
 On one synthetic year of chat (1,396 messages, 80 probes), averaged over its English and
 Russian versions and two judges, reading the entire history scored **86.4%** and Kinmem
@@ -66,6 +64,11 @@ writes the reply to the user. For another provider, implement `ModelGateway`: on
 `async complete(call) -> ModelReply` method.
 
 ## Set up
+
+Your application keeps its chat, its database and its model provider. Kinmem makes no second
+copy of the messages: it reads each one where your application stored it, and saves the
+summaries and user profiles it builds in the same database
+([Storage](https://github.com/rdudov/kinmem/blob/main/docs/STORAGE.md)).
 
 ```python
 import sqlite3
@@ -141,17 +144,25 @@ async def answer(user_id, message):
     asyncio.create_task(coro=compressor.compress_context_background(
         user_id=user_id, turn=[message, reply]))
     return reply_text
-
-
-# In your async code: answer Sam's greeting, then the next question.
-await answer(user_id=user_id, message=first)    # "Hi Sam! How can I help?"
-
-message = log.append(user_id=user_id, role="user", content="What should you call me?")
-await answer(user_id=user_id, message=message)  # "Sam."
 ```
 
-For the second question, `context.text` includes the record `User · Name: Sam`.
-`context.recent` contains the greeting and the assistant’s reply.
+Months later, Sam's memory already holds the two events from the top of this page: in April
+Sam was selling the sofa because of a move to Porto, and in May the move fell through and Sam
+decided to stay in Leeds. In August, in your async code:
+
+```python
+# User: "Do you remember why we were selling the sofa?"
+message = log.append(user_id=user_id, role="user",
+                     content="Do you remember why we were selling the sofa?")
+reply_text = await answer(user_id=user_id, message=message)
+print(reply_text)
+# Assistant: "You were selling it because you were moving to Porto in June.
+#             In May the move fell through, and you decided to stay in Leeds."
+```
+
+For this question, `context.text` includes both events, April and May, with the IDs of the
+messages they came from. `context.recent` holds only the latest turns of the conversation,
+which no longer reach back to April or May.
 
 - Pass what `log.append` returned. A message that is not stored in the log raises
   `kinmem.TurnNotLogged`, and nothing is done.

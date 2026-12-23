@@ -5,16 +5,18 @@ year of chat (1,396 messages, 710 from the user) was replayed into each system, 
 80 probes were asked at three points of the year. The same answer model wrote every reply; two
 model judges scored them.
 
-![Seven memory approaches: score and answer-model input per probe](benchmark.svg)
+![Six memory approaches: score and answer-model input per probe](benchmark.svg)
 
 **Score** is the mean share of available points over the English and Russian versions of the
 conversation and both judges. **Answer input** is what the answer model read per probe; token
 counts come from the English run.
 
-The approaches, top to bottom: the entire history up to the probe in the prompt; Kinmem
-(profile, stories and conversation search, assembled by `ContextAssembler`); SQLite full-text
-search; vector search over messages; keyword search; extracted facts with embeddings; a
-rolling summary. All but the entire history also show the same recent window.
+The approaches in the chart, top to bottom: the entire history up to the probe in the prompt;
+Kinmem (profile, stories and conversation search, assembled by `ContextAssembler`); SQLite
+full-text search; vector search over messages; extracted facts with embeddings; a rolling
+summary. A seventh approach, keyword search, is left out of the chart because its result is
+close to full-text search: it scored 59.1% with 5,612 answer-input tokens per probe. All but
+the entire history also show the same recent window.
 
 Every system started from empty storage. Kinmem's first profile was built after the first
 three weeks of the conversation (96 messages, 48 from the user) by its initial load,

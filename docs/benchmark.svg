@@ -1,18 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="920" height="552" viewBox="0 0 920 552" role="img" aria-labelledby="title description">
-  <title id="title">Answer quality and answer input per probe of seven memory approaches</title>
-  <desc id="description">Mean score over the English and Russian runs and two judges, on 80 probes in one synthetic year of chat, and the answer model's input tokens per probe. Entire history: 86.4 percent, 117,367 tokens. Kinmem: 77.3 percent, 6,597. Full-text search: 62.0 percent, 6,077. Message embeddings: 61.3 percent, 6,684. Keyword search: 59.1 percent, 5,612. Fact embeddings: 53.8 percent, 5,291. Rolling summary: 50.9 percent, 5,254.</desc>
-  <rect width="920" height="552" fill="#fafbf9" rx="18"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="508" viewBox="0 0 920 508" role="img" aria-labelledby="title description">
+  <title id="title">Answer quality and answer input per probe of six memory approaches</title>
+  <desc id="description">Mean score over the English and Russian runs and two judges, on 80 probes in one synthetic year of chat, and the answer model's input tokens per probe. Entire history: 86.4 percent, 117,367 tokens. Kinmem: 77.3 percent, 6,597. Full-text search: 62.0 percent, 6,077. Message embeddings: 61.3 percent, 6,684. Fact embeddings: 53.8 percent, 5,291. Rolling summary: 50.9 percent, 5,254.</desc>
+  <rect width="920" height="508" fill="#fafbf9" rx="18"/>
   <g font-family="Lato, Arial, sans-serif" fill="#122d35">
-    <text x="32" y="46" font-weight="700" font-size="29">How much of a year fits in a reply?</text>
-    <text x="32" y="78" fill="#455e63" font-size="18">Synthetic chat  ·  1,396 messages  ·  80 probes  ·  tokens from the English run</text>
-    <g font-size="16" font-weight="700" fill="#455e63">
+    <text x="32" y="46" font-weight="700" font-size="27">How much of a year fits in a reply?</text>
+    <text x="32" y="78" fill="#455e63" font-size="16">Synthetic chat  ·  1,396 messages  ·  80 probes  ·  tokens from the English run</text>
+    <g font-size="15" font-weight="700" fill="#455e63">
       <text x="32" y="124">Context supplied</text>
       <text x="262" y="124">Score: English and Russian, two judges</text>
       <text x="888" y="114" text-anchor="end">Answer input</text>
       <text x="888" y="134" text-anchor="end">per probe</text>
     </g>
     <path d="M32 147H888" stroke="#bccbc9"/>
-    <g transform="translate(0 168)" font-size="19" font-weight="700">
+    <g transform="translate(0 168)" font-size="17" font-weight="700">
       <text x="32" y="6">Entire history</text>
       <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
       <rect x="262" y="-7" width="241.94" height="14" rx="4" fill="#325b78"/>
@@ -20,52 +20,45 @@
       <text x="888" y="6" text-anchor="end">117,367</text>
     </g>
     <rect x="16" y="191" width="888" height="41" rx="8" fill="#dcf3ea"/>
-    <g transform="translate(0 212)" font-size="19" font-weight="700" fill="#00583f">
+    <g transform="translate(0 212)" font-size="17" font-weight="700" fill="#00583f">
       <text x="32" y="6">Kinmem</text>
       <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
       <rect x="262" y="-7" width="216.56" height="14" rx="4" fill="#00704f"/>
       <text x="612" y="6" text-anchor="end">77.3%</text>
       <text x="888" y="6" text-anchor="end">6,597</text>
     </g>
-    <g transform="translate(0 256)" font-size="19" font-weight="400">
+    <g transform="translate(0 256)" font-size="17" font-weight="400">
       <text x="32" y="6">Full-text search</text>
       <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
       <rect x="262" y="-7" width="173.69" height="14" rx="4" fill="#879faa"/>
       <text x="612" y="6" text-anchor="end">62.0%</text>
       <text x="888" y="6" text-anchor="end">6,077</text>
     </g>
-    <g transform="translate(0 300)" font-size="19" font-weight="400">
+    <g transform="translate(0 300)" font-size="17" font-weight="400">
       <text x="32" y="6">Message embeddings</text>
       <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
       <rect x="262" y="-7" width="171.50" height="14" rx="4" fill="#879faa"/>
       <text x="612" y="6" text-anchor="end">61.3%</text>
       <text x="888" y="6" text-anchor="end">6,684</text>
     </g>
-    <g transform="translate(0 344)" font-size="19" font-weight="400">
-      <text x="32" y="6">Keyword search</text>
-      <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
-      <rect x="262" y="-7" width="165.38" height="14" rx="4" fill="#879faa"/>
-      <text x="612" y="6" text-anchor="end">59.1%</text>
-      <text x="888" y="6" text-anchor="end">5,612</text>
-    </g>
-    <g transform="translate(0 388)" font-size="19" font-weight="400">
+    <g transform="translate(0 344)" font-size="17" font-weight="400">
       <text x="32" y="6">Fact embeddings</text>
       <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
       <rect x="262" y="-7" width="150.50" height="14" rx="4" fill="#879faa"/>
       <text x="612" y="6" text-anchor="end">53.8%</text>
       <text x="888" y="6" text-anchor="end">5,291</text>
     </g>
-    <g transform="translate(0 432)" font-size="19" font-weight="400">
+    <g transform="translate(0 388)" font-size="17" font-weight="400">
       <text x="32" y="6">Rolling summary</text>
       <rect x="262" y="-7" width="280" height="14" rx="4" fill="#e1e9e9"/>
       <rect x="262" y="-7" width="142.62" height="14" rx="4" fill="#879faa"/>
       <text x="612" y="6" text-anchor="end">50.9%</text>
       <text x="888" y="6" text-anchor="end">5,254</text>
     </g>
-    <path d="M32 462H888" stroke="#bccbc9"/>
-    <g font-size="17" fill="#35545a">
-      <text x="32" y="492">With Kinmem the answer model read 17.8× fewer input tokens than with the entire history.</text>
-      <text x="32" y="516">Kinmem's writing and recall run on other models; their tokens are not in this chart.</text>
+    <path d="M32 418H888" stroke="#bccbc9"/>
+    <g font-size="16" fill="#35545a">
+      <text x="32" y="448">With Kinmem the answer model read 17.8× fewer input tokens than with the entire history.</text>
+      <text x="32" y="472">Kinmem's writing and recall run on other models; their tokens are not in this chart.</text>
     </g>
   </g>
 </svg>

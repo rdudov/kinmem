@@ -43,22 +43,27 @@ async def background_work():
 class DocsGateway(StubGateway):
     """The initial-load replies of the bootstrap tests, plus the write and read purposes."""
 
+    keywords = ["walk"]                                  # what the scripted search looks for
+
     async def complete(self, call):
         if call.purpose == "search_keywords":
             self.calls.append(call)
-            return ModelReply(json.dumps({"main_topic": "walks", "keywords": ["walk"], "keywords_alt": []}))
+            return ModelReply(json.dumps({"main_topic": self.keywords[0], "keywords": self.keywords,
+                                          "keywords_alt": []}))
         if call.purpose == "memory_profile_update":
             self.calls.append(call)
             return ModelReply('{"edits": []}')
         if call.purpose == "memory_query_select":
             self.calls.append(call)
             data = json.loads(call.prompt)
-            return ModelReply(json.dumps({"record_ids": [r["id"] for r in data["memory_store"]["records"]],
-                                          "histories": []}))
+            store = data["memory_store"]
+            return ModelReply(json.dumps({"record_ids": [r["id"] for r in store["records"]],
+                                          "histories": [{"track_id": t["id"], "event_ids": [e["id"] for e in t["timeline"]]}
+                                                        for t in store["tracks"]]}))
         if call.purpose == "memory_raw_compact":
             self.calls.append(call)
             best = [row for row in json.loads(call.prompt)["conversation_history"] if row.get("match_rank") == 1]
-            return ModelReply(f"The user walks in the evening ({best[0]['id']})." if best else "")
+            return ModelReply(f"The user said: {best[0]['content']} ({best[0]['id']})" if best else "")
         return await super().complete(call)
 
 
@@ -80,15 +85,48 @@ class YourModel:
 
     async def __call__(self, *, system, messages):
         self.requests.append((system, messages))
-        if messages[-1]["content"] == "Hi, I'm Sam.":
-            return "Hi Sam! How can I help?"
+        if "sofa" in messages[-1]["content"]:
+            # Both events must reach the model, or it cannot explain the two dates.
+            if SALE in system and CALLED_OFF in system:
+                return SOFA_REPLY
+            return "I don't remember why."
         return "Sam." if "User · Name: Sam" in system else "I don't know your name yet."
 
 
-async def readme_setup(tmp_path, monkeypatch):
-    """README "Set up" and "Start memory for a user", run as printed; the reply contexts are kept."""
+# The README's August question: two earlier events, as its premise says, are already in memory.
+SALE, CALLED_OFF = "Selling the sofa: moving to Porto in June.", "The move fell through; staying in Leeds."
+SOFA_REPLY = ("You were selling it because you were moving to Porto in June. "
+              "In May the move fell through, and you decided to stay in Leeds.")
+
+
+def sofa_history(log, profiles, user_id):
+    """Sam's conversation from March to August with the sale and the cancelled move in the profile, as a story."""
+    hello = log.append(user_id, "user", "Hi, I'm Sam.", timestamp="2026-03-04T09:00:00")
+    log.append(user_id, "assistant", "Hi Sam!", timestamp="2026-03-04T09:00:05")
+    april = log.append(user_id, "user", "We're moving to Porto in June, so we're selling the sofa.",
+                       timestamp="2026-04-02T18:00:00")
+    log.append(user_id, "assistant", "Good luck with the move!", timestamp="2026-04-02T18:00:05")
+    may = log.append(user_id, "user", "The move fell through. We're staying in Leeds.", timestamp="2026-05-14T19:00:00")
+    log.append(user_id, "assistant", "Sorry to hear that.", timestamp="2026-05-14T19:00:05")
+    for n in range(30):                                  # June and July: enough turns to push May out of `recent`
+        stamp = f"2026-{6 + n // 15:02}-{1 + n % 15:02}T20:00:00"
+        log.append(user_id, "user", f"Day {n}: a quiet evening at home.", timestamp=stamp)
+        log.append(user_id, "assistant", "Sounds nice.", timestamp=stamp)
+    profiles.create_profile(user_id=user_id, profile={
+        "core_ids": ["name"],
+        "records": [{"id": "name", "subject": "User", "field": "Name", "value": "Sam", "status": "current",
+                     "dates": ["2026-03-04"], "source_ids": [f"db:{hello['id']}"]}],
+        "tracks": [{"id": "t01", "title": "Moving to Porto", "state": "closed", "timeline": [
+            {"id": "t01-e001", "date": "2026-04-02", "event": SALE, "source_ids": [f"db:{april['id']}"]},
+            {"id": "t01-e002", "date": "2026-05-14", "event": CALLED_OFF, "source_ids": [f"db:{may['id']}"]}]}],
+    })
+    return april, may
+
+
+async def readme_setup(tmp_path, monkeypatch, start=True):
+    """README "Set up" (and "Start memory for a user"), run as printed; the reply contexts are kept."""
     readme = fragments("README.md")
-    assert len(readme) == 4, "a fragment was added or removed: run it here too"
+    assert len(readme) == 5, "a fragment was added or removed: run it here too"
     monkeypatch.chdir(tmp_path)                      # "Set up" opens chat.sqlite3 in the current directory
     gateway, your_model = DocsGateway(), YourModel()
     ns = {"gateway": gateway, "your_model": your_model, "YOUR_INSTRUCTIONS": "You are a helpful assistant."}
@@ -101,35 +139,54 @@ async def readme_setup(tmp_path, monkeypatch):
         return contexts[-1]
 
     monkeypatch.setattr(ns["assembler"], "assemble", kept)
-    await run(readme[2], ns, "README#2")             # Start memory for a user
+    if start:
+        await run(readme[2], ns, "README#2")         # Start memory for a user
     return readme, ns, contexts
 
 
-async def test_readme_first_use_runs_as_printed(tmp_path, monkeypatch):
-    """The printed path alone: a greeting, its reply, then a question the stored fact answers."""
-    readme, ns, contexts = await readme_setup(tmp_path, monkeypatch)
-    log, profiles, your_model, first = ns["log"], ns["profiles"], ns["your_model"], ns["first"]
-    record, = profiles.load_profile("u1")[0]["records"]
-    assert (record["value"], record["source_ids"]) == ("Sam", [f"db:{first['id']}"])
+async def test_readme_start_memory_stores_the_fact_with_its_source(tmp_path, monkeypatch):
+    readme, ns, _ = await readme_setup(tmp_path, monkeypatch)
+    record, = ns["profiles"].load_profile("u1")[0]["records"]
+    assert (record["value"], record["source_ids"]) == ("Sam", [f"db:{ns['first']['id']}"])
+    await run(readme[2], ns, "README#2 again")       # a second message from the same user creates nothing
+    assert ns["profiles"].load_profile("u1")[0]["records"] == [record]
 
-    await run(readme[3], ns, "README#3")             # Answer a message: the greeting, then the question
-    message = ns["message"]
-    assert message["content"] == "What should you call me?"
-    assert [m["content"] for m in log.get_recent_messages("u1", 10)][::-1] == [
-        "Hi, I'm Sam.", "Hi Sam! How can I help?", "What should you call me?", "Sam."]
-    (_, greeting), (system, messages) = your_model.requests
-    assert greeting == [{"role": "user", "content": "Hi, I'm Sam."}]
-    # What the README says the second call sends: the fact in context.text, its source, the first
-    # turn in context.recent and the new message once, last.
-    context = contexts[-1]
-    assert system.endswith(context.text) and "User · Name: Sam" in context.text
-    assert first["id"] in context.source_ids
-    assert [m["content"] for m in context.recent] == ["Hi, I'm Sam.", "Hi Sam! How can I help?"]
-    assert messages == [{"role": "user", "content": "Hi, I'm Sam."},
-                        {"role": "assistant", "content": "Hi Sam! How can I help?"},
-                        {"role": "user", "content": "What should you call me?"}]
+
+async def test_readme_august_question_is_answered_from_memory(tmp_path, monkeypatch, capsys):
+    """README "Answer a message" as printed: the August question, with April and May already in memory."""
+    readme, ns, contexts = await readme_setup(tmp_path, monkeypatch, start=False)
+    log, your_model = ns["log"], ns["your_model"]
+    ns["user_id"] = "u1"                             # Sam, as in "Start memory for a user"
+    ns["gateway"].keywords = ["sofa"]
+    april, may = sofa_history(log, ns["profiles"], "u1")
+    before = len(log.get_recent_messages("u1", 1_000))
+
+    await run(readme[3], ns, "README#3")             # define answer
+    await run(readme[4], ns, "README#4")             # the August question
+    question = "Do you remember why we were selling the sofa?"
+    (system, messages), = your_model.requests
+    context, = contexts
+    # Both events come from memory, with their sources, not from the recent turns.
+    assert SALE in context.text and CALLED_OFF in context.text and system.endswith(context.text)
+    assert {april["id"], may["id"]} <= set(context.source_ids)
+    earlier = json.dumps(messages[:-1])
+    assert all(word not in earlier for word in ("sofa", "Porto", "Leeds"))
+    # The question goes to the model once, last.
+    assert [m["content"] for m in messages].count(question) == 1 and messages[-1] == {"role": "user", "content": question}
+    # The reply is printed, returned and stored after the question.
+    assert ns["reply_text"] == SOFA_REPLY and capsys.readouterr().out.strip() == SOFA_REPLY
+    assert [m["content"] for m in log.get_recent_messages("u1", 2)][::-1] == [question, SOFA_REPLY]
+    assert len(log.get_recent_messages("u1", 1_000)) == before + 2
     await background_work()                          # the writes the fragment scheduled
     assert log.next_query_memory_batch("u1") is None
+
+
+async def test_readme_assistant_reply_is_what_the_model_answered():
+    """The comment under the call quotes the reply the scripted model gives with both events in memory."""
+    block = fragments("README.md")[4]
+    quoted = " ".join(line.lstrip("# ").strip() for line in block.split("# Assistant:")[1].splitlines())
+    assert quoted.strip('" ') == SOFA_REPLY
+    assert '# User: "Do you remember why we were selling the sofa?"' in block
 
 
 async def test_readme_answer_sends_only_the_recent_window_of_a_long_log(tmp_path, monkeypatch):
@@ -137,9 +194,7 @@ async def test_readme_answer_sends_only_the_recent_window_of_a_long_log(tmp_path
     readme, ns, contexts = await readme_setup(tmp_path, monkeypatch)
     log, gateway, your_model = ns["log"], ns["gateway"], ns["your_model"]
     earlier = chat(log, 40, user="u1")
-    definitions = [node for node in ast.parse(readme[3]).body if isinstance(node, (ast.Import, ast.AsyncFunctionDef))]
-    # `answer` alone, without the calls the README makes after it
-    await run(ast.unparse(ast.Module(body=definitions, type_ignores=[])), ns, "README#3 answer")
+    await run(readme[3], ns, "README#3")             # define answer
     message = log.append("u1", "user", "What should you call me?")
     assert await ns["answer"](user_id="u1", message=message) == "Sam."
     (system, messages), = your_model.requests
