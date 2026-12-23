@@ -193,6 +193,8 @@ def test_initial_load_figures_for_2000_messages(user_chars, reply_chars, summary
 # -- links inside the repository ---------------------------------------------------------------
 
 LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)\)")
+# README.md links by absolute address so that they also work on PyPI; these point into this tree.
+PUBLISHED = re.compile(r"https://(?:github\.com/rdudov/kinmem/blob|raw\.githubusercontent\.com/rdudov/kinmem)/main/")
 
 
 def slug(heading):
@@ -206,7 +208,7 @@ def anchors(path):
     return {slug(m) for m in re.findall(r"^#{1,6} (.+)$", text, re.M)}
 
 
-def test_relative_links_resolve():
+def test_links_into_the_repository_resolve():
     if not (ROOT / "benchmark").is_dir():
         pytest.skip("the source archive leaves out benchmark/, which the documents link to")
     sources = [p for p in ROOT.rglob("*.md") if ".git" not in p.parts and "node_modules" not in p.parts
@@ -215,10 +217,12 @@ def test_relative_links_resolve():
     for source in sources:
         text = re.sub(r"```.*?```", "", source.read_text(encoding="utf-8"), flags=re.S)
         for target in LINK.findall(text):
-            if re.match(r"[a-z]+:", target):
+            published = PUBLISHED.match(target)
+            if re.match(r"[a-z]+:", target) and not published:
                 continue
-            path, _, anchor = target.partition("#")
-            resolved = (source.parent / path).resolve() if path else source
+            path, _, anchor = target[published.end():].partition("#") if published else target.partition("#")
+            base = ROOT if published else source.parent
+            resolved = (base / path).resolve() if path else source
             if not resolved.exists():
                 broken.append(f"{source.relative_to(ROOT)}: {target}")
             elif anchor and resolved.suffix == ".md" and anchor not in anchors(resolved):
