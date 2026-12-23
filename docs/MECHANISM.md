@@ -86,14 +86,16 @@ sequenceDiagram
 ### When write does something
 
 Each call reads the user's unsummarized rows from your log and keeps the newest of them
-verbatim: at least `min_pairs` (8) exchanges and at most `max_pairs` (15), within 20,000
-characters minus a 10% reserve for the next message (`WindowSettings`). Nothing else happens
-until more than that is unsummarized. Then the oldest whole exchanges that no longer fit,
-at least six messages, become one summary, and the profile writer gets them as one queued
+verbatim: at most `max_pairs` (15) exchanges and no more than 20,000 characters minus a 10%
+reserve for the next message, except that `min_pairs` (8) exchanges always stay even when
+they are longer (`WindowSettings`; the character budget is soft, the minimum wins). Nothing
+else happens until more than that is unsummarized. Then the oldest whole exchanges that no
+longer fit become one summary — usually at least six messages, fewer only when fewer than six
+are older than the newest 8 exchanges — and the profile writer gets them as one queued
 batch. So with chat-length messages (tens to hundreds of characters) the first summary comes
 after 10–15 exchanges and later ones on about one call in three, three exchanges at a time;
-the profile can change only as often. Only messages of thousands of characters overflow the window on
-nearly every turn. The other calls make no model call, except when an earlier batch is due
+the profile can change only as often. Only messages of thousands of characters overflow the
+window on nearly every turn. The other calls make no model call, except when an earlier batch is due
 for a retry (`update_from_compression` runs on every call and returns at once when the queue
 is empty or not yet due).
 

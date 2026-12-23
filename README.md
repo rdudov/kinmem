@@ -49,10 +49,11 @@ def after_turn(user_id: str, turn: list[dict]) -> None:
   of `content`). A message without it, with an id your log does not hold, or with another text
   than its row raises `kinmem.TurnNotLogged` at the call, and nothing is done. Kinmem reads the
   older unsummarized turns from your log.
-- **It does**, on **most calls, nothing**: Kinmem keeps the recent window (8–15 exchanges, up
-  to 20,000 characters) verbatim. Only when it overflows are the oldest exchanges summarized
-  and stored through your `log.save_l1_batch`, which also queues their message IDs; the
-  profile writer then turns that batch into profile edits. With chat-length messages that is
+- **It does**, on **most calls, nothing**: Kinmem keeps the recent window verbatim: 8–15
+  exchanges, cut at 20,000 characters, but never below 8 exchanges, however long. Only when
+  it overflows are the oldest exchanges summarized and stored through your
+  `log.save_l1_batch`, which also queues their message IDs; the profile writer then turns
+  that batch into profile edits. With chat-length messages that is
   the first time after 10–15 exchanges, then on one call in three, about three exchanges at a
   time; only messages of thousands of characters overflow it on nearly every turn. The other
   calls read the unsummarized rows from your log and, unless a queued batch is due for a

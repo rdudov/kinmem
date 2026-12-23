@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from kinmem import ContextCompressor, ModelReply, ProfileBootstrap, SQLiteConversationLog, SQLiteProfileStore
+from kinmem.window import filter_history_by_limits
 
 from test_bootstrap import StubGateway
 
@@ -164,6 +165,17 @@ async def test_chat_length_messages_are_summarized_on_one_call_in_three(user_cha
 async def test_very_long_messages_overflow_the_window_on_nearly_every_turn():
     made = await summary_turns(1_000, 3_000)
     assert len(made) >= 0.8 * (60 - made[0])
+
+
+def test_the_window_budget_is_soft_and_a_short_batch_is_possible():
+    """MECHANISM "When write does something": the minimum of 8 exchanges wins over 20,000
+    characters, and a summary can hold fewer than six messages when fewer are older."""
+    rows = [{"id": n, "role": role, "content": ("q" * 1_000 if role == "user" else "r" * 3_000)}
+            for n, role in enumerate(["user", "assistant"] * 9)]
+    window = filter_history_by_limits(rows, min_pairs=8, max_pairs=15, max_chars=20_000)
+    assert len(window) == 16 and sum(len(r["content"]) for r in window) == 32_000
+    compressor = ContextCompressor(SQLiteConversationLog(sqlite3.connect(":memory:"), "bot"), StubGateway(), "bot")
+    assert compressor._prefix_cut(rows) == 2
 
 
 @pytest.mark.parametrize("user_chars, reply_chars, summary_calls, discovery_calls, calls, minutes", [

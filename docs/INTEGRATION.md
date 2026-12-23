@@ -76,22 +76,26 @@ profile = await bootstrap.run(user_id)         # stores the profile; None if not
 
 It summarizes the unsummarized history (one `WRITER` call per 20 messages, or per 20,000
 characters of long messages) and builds the profile from the user's own messages with cheap
-`SERVICE` calls (one per 40,000 characters of them, then one per profile section and per 60
-facts of it, usually 14, and one for stories). **It takes time**, so run it as a job, not in a
-request. `plan` gives the exact count for your data; for 2,000 messages:
+`SERVICE` calls (one per 40,000 characters of them, then one per 60 facts of each profile
+section that has any, and one for stories). **It takes time**, so run it as a job, not in a
+request. `plan` counts the summary and discovery calls exactly for the history as it is now;
+the merge calls are an estimate: `plan` assumes one per section (14), while the run makes one
+per 60 facts the discovery found in a section and none for an empty one. Retries of unusable
+replies are not counted, and a resumed run skips what it already received. So the totals
+below are estimates; for 2,000 messages:
 
-| Message lengths (user / reply, characters) | Summary calls | Discovery calls | All calls | At 10 s a call |
+| Message lengths (user / reply, characters) | Summary calls | Discovery calls | All calls, about | At 10 s a call, about |
 | --- | ---: | ---: | ---: | ---: |
 | 100 / 400 | 98 | 3 | 116 | 19 min |
 | 300 / 3,000 | 163 | 8 | 186 | 30 min |
 | 2,000 / 8,000 | 489 | 50 | 554 | 86 min |
 
-10 s a call is an assumption, not a measurement: summaries run one after another, discovery
-four at a time. While it runs, background compression of that user waits and replies do not
-summarize on their path. A failed run (an exception, or `RuntimeError` when a reply stayed
-unusable after one retry) stores no profile and continues where it stopped: summaries stay
-stored, and pass the `progress` your `save_progress` last saved so no received reply is
-requested again.
+All calls assume 14 merge calls and no retries; 10 s a call is an assumption, not a
+measurement: summaries run one after another, discovery four at a time. While it runs,
+background compression of that user waits and replies do not summarize on their path. A failed
+run (an exception, or `RuntimeError` when a reply stayed unusable after one retry) stores no
+profile and continues where it stopped: summaries stay stored, and pass the `progress` your
+`save_progress` last saved so no received reply is requested again.
 
 **A new user**, or one who should start empty: store a first profile yourself, for example
 from a short introduction the user confirmed (see `create_profile` in
@@ -207,7 +211,8 @@ the turns shown before the new message. In that order the reply model gets:
 2. **The summaries** (`(compressed context)`): the five newest, oldest first
    (`ContextSettings.summaries=5`).
 3. **The recent turns** (`.recent`): the newest messages no shown summary covers, 8–15
-   exchanges within 20,000 characters minus the new message (`WindowSettings`). If the window
+   exchanges, cut at 20,000 characters minus the new message but never below 8 exchanges, so
+   very long messages can make them longer (`WindowSettings`). If the window
    would lose unsummarized messages, `prepare_context` summarizes them first.
 
 The search behind it: one fast-model call (`search_keywords`, `SERVICE`, ≤256 tokens) reads the
