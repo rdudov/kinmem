@@ -154,7 +154,8 @@ Russian versions and two judges, reading the entire history scored **86.4%** and
 **77.3%**, ahead of full-text search (62.0%) and vector search (61.3%). The answer model read
 **17.8× fewer** input tokens with Kinmem; counting its writing and recall, Kinmem used more
 input over the whole run. [What was measured](https://github.com/rdudov/kinmem/blob/main/docs/BENCHMARK.md) ·
-[method and data](https://github.com/rdudov/kinmem/blob/main/benchmark/METHOD.md).
+[method and data](https://github.com/rdudov/kinmem/blob/main/benchmark/METHOD.md) · the dataset is also
+[on Hugging Face](https://huggingface.co/datasets/rdudov/kinmem-benchmark).
 
 ## Alpha
 

@@ -28,5 +28,7 @@ probe, so over the whole run it used more input tokens in total than the entire 
 
 The dataset, the systems, the judges, the statistics and the limits are in
 [`benchmark/METHOD.md`](../benchmark/METHOD.md).
+The dataset itself, in English and Russian, is in [`benchmark/dataset/`](../benchmark/dataset/README.md)
+and mirrored on Hugging Face as [`rdudov/kinmem-benchmark`](https://huggingface.co/datasets/rdudov/kinmem-benchmark).
 
 [Models](MODELS.md) · [Back to Kinmem](../README.md)

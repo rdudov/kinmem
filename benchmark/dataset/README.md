@@ -13,17 +13,18 @@ tags:
 size_categories:
   - n<1K
 configs:
-  - config_name: en
+  - config_name: messages
+    default: true
     data_files:
-      - split: messages
+      - split: en
         path: en/messages.jsonl
-      - split: questions
-        path: en/questions.jsonl
-  - config_name: ru
-    data_files:
-      - split: messages
+      - split: ru
         path: ru/messages.jsonl
-      - split: questions
+  - config_name: questions
+    data_files:
+      - split: en
+        path: en/questions.jsonl
+      - split: ru
         path: ru/questions.jsonl
 ---
 
@@ -37,6 +38,10 @@ nothing, things said once and never repeated.
 
 Two languages: `ru/` is the original; `en/` is its reviewed translation, used for the published
 run. Same ids, same order, same structure in both.
+
+The canonical copy lives in the kinmem repository on GitHub, [`benchmark/dataset/`](https://github.com/rdudov/kinmem/tree/main/benchmark/dataset),
+beside the harness that replays it. [`rdudov/kinmem-benchmark`](https://huggingface.co/datasets/rdudov/kinmem-benchmark) on Hugging Face mirrors
+the same files byte for byte; `hashes.sha256` checks either copy.
 
 ## Files
 
@@ -114,8 +119,9 @@ in what they recall, not in what the conversation contains.
 
 ## Using it
 
-The harness that replays it lives beside it in this repository: see
-[`../METHOD.md`](../METHOD.md) and [`../README.md`](../README.md).
+The harness that replays it lives beside it in the kinmem repository: see
+[`benchmark/METHOD.md`](https://github.com/rdudov/kinmem/blob/main/benchmark/METHOD.md) and
+[`benchmark/README.md`](https://github.com/rdudov/kinmem/blob/main/benchmark/README.md).
 
 ```sh
 cd benchmark
@@ -125,7 +131,7 @@ python -m bench.run --config stub --dataset dataset/en --validate-only
 
 ## License
 
-MIT, the licence of this repository ([`../../LICENSE`](../../LICENSE)).
+MIT, the licence of the kinmem repository ([`LICENSE`](https://github.com/rdudov/kinmem/blob/main/LICENSE)).
 
 ## Citation
 
