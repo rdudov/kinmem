@@ -16,13 +16,15 @@ the turns that mention the cat.
 """
 
 import asyncio
+import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from kinmem import READER, SERVICE, WRITER, ContextCompressor, QueryMemoryStores, WindowSettings
+from kinmem import (READER, SERVICE, WRITER, ContextCompressor, QueryMemoryStores, SQLiteConversationLog,
+                    SQLiteProfileStore, WindowSettings)
 from kinmem.providers import from_env
+from kinmem.search import rank_hits
 from quickstart import create_profile
-from sqlite_chat import ChatLog
 
 TURNS = [
     "My sister Ana is visiting next week.",
@@ -54,42 +56,45 @@ async def main():
     gateway = from_env(events=show)
     with TemporaryDirectory() as folder:
         database = Path(folder) / "chat.sqlite3"
-        log, uid = ChatLog(database), "u1"
-        first = log.append(uid, "2026-05-01", "user", "Please call me Sam.")
-        create_profile(log.profiles, uid, first)
-        stores = QueryMemoryStores(gateway, log.profiles)
+        db, uid = sqlite3.connect(database), "u1"
+        log, profiles = SQLiteConversationLog(db, "demo"), SQLiteProfileStore(db, "demo")
+        first = log.append(uid, "user", "Please call me Sam.", timestamp="2026-05-01")
+        create_profile(profiles, uid, first)
+        stores = QueryMemoryStores(gateway, profiles)
         # A small recent window so this short conversation already has old turns to summarize.
         # The default window keeps 8 to 15 exchanges verbatim.
         compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores,
                                        window=WindowSettings(min_pairs=4, max_pairs=6))
-        history = [first, log.append(uid, "2026-05-01", "assistant", "Nice to meet you, Sam!")]
+        history = [first, log.append(uid, "assistant", "Nice to meet you, Sam!", timestamp="2026-05-01")]
         for day, text in enumerate(TURNS, start=2):
-            history.append(log.append(uid, f"2026-05-{day:02}", "user", text))
-            history.append(log.append(uid, f"2026-05-{day:02}", "assistant", "Thanks for telling me."))
+            history.append(log.append(uid, "user", text, timestamp=f"2026-05-{day:02}"))
+            history.append(log.append(uid, "assistant", "Thanks for telling me.", timestamp=f"2026-05-{day:02}"))
         print("Write: summarize the oldest turns, queue them, update the profile")
         await compressor.compress_context_background(uid, history)
         summary = log.get_latest_l1_aggregate(uid)
-        records = log.profiles.load_profile(uid)[0]["records"]
+        records = profiles.load_profile(uid)[0]["records"]
         print("Summary:", summary and summary["content"])
         print("Profile records:", [f"{r['subject']}: {r['value']}" for r in records])
         if not summary or len(records) < 2 or log.next_query_memory_batch(uid) is not None:
             raise SystemExit("The write path did not add a profile record; see the calls above")
-        log.db.close()
+        db.close()
 
         cat_turns = {turn["id"] for turn in history if "Pixel" in turn["content"]}
         question = "What is my cat called?"
         print("Read after reopening the database, from the profile only")
-        log = ChatLog(database)
-        reopened = QueryMemoryStores(gateway, log.profiles).for_user(uid)
+        db = sqlite3.connect(database)
+        log = SQLiteConversationLog(db, "demo")
+        reopened = QueryMemoryStores(gateway, SQLiteProfileStore(db, "demo")).for_user(uid)
         result = await reopened.synthesize(question, uid)
         print(result.context)
         check(result, "curated", cat_turns, "The saved profile record")
         print("Read with search hits, compacted by the reader model")
-        hits = log.search(uid, "Pixel")
+        # Kinmem's own search of this user's log with a fixed phrase; ContextAssembler picks phrases with a model.
+        hits = rank_hits(log.search_messages(uid, ["pixel"]), ["pixel"])
         result = await reopened.synthesize(question, uid, raw_fragments=hits)
         print(result.context)
         check(result, "compact_citation", {hit["id"] for hit in hits}, "The reader")
-        log.db.close()
+        db.close()
         failed = [f"{c['purpose']}: {c['outcome']}" for c in CALLS if c["outcome"] != "ok"]
         if failed or {c["model_class"] for c in CALLS} != {SERVICE, WRITER, READER}:
             raise SystemExit(f"Not every model class answered successfully: {failed}; see the calls above")

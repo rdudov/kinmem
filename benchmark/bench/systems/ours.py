@@ -1,10 +1,12 @@
-"""`ours`: kinmem through its public API, on the reference profile store.
+"""`ours`: kinmem through its public API, on its reference log and profile store.
 
-1. The conversation with L1 summaries: inherited from `compressed` (kinmem's ContextCompressor).
-2. Search over the uncompressed log with a model reading the hits: one cheap call picks search
-   phrases, the host search returns every match of both roles plus the 60 latest turns, and
-   `QueryMemorySynthesizer.synthesize` hands them to its `memory_raw_compact` reader.
-3./4. Records (cards) and stories:
+The reply context is `kinmem.ContextAssembler.assemble`, the call an application makes:
+1. the conversation with L1 summaries (kinmem's ContextCompressor, as in `compressed`);
+2. search over the user's log with a model reading the hits: kinmem's cheap call picks search
+   phrases, kinmem's search returns every match of both roles plus the 60 latest turns, and
+   `QueryMemorySynthesizer.synthesize` hands them to its `memory_raw_compact` reader; every
+   user turn's phrases are stored as its keyword index (`ContextAssembler.index_message`);
+3./4. records (cards) and stories:
    * seeding: when the replay passes `ours_seed_at` the first profile is built from the
      user's messages so far (`bench.systems.seed`) and stored with
      `SQLiteProfileStore.create_profile`, as a host enables memory for a user;
@@ -12,7 +14,7 @@
      and `compress_context_background` runs `update_from_compression` (the `writer` role),
      followed by story compaction (the `compaction` role) when the profile fills;
    * reading: `synthesize` selects records and story events for the question.
-If synthesis returns no text the raw search hits are shown instead, in the host's raw format.
+If synthesis returns no text the raw search hits are shown instead, in kinmem's raw format.
 
 Profiles, archive, queue and log share one SQLite file (`host.sqlite`), so a checkpoint snapshot
 is one consistent database copy.
@@ -28,17 +30,16 @@ from kinmem import MemorySettings, QueryMemoryStores
 
 from bench import clock
 from bench.dataset import parse_ts
-from bench.host import USER_ID, format_hits
-from bench.systems import memory_section
-from bench.systems.plain_search import PlainSearch
+from bench.host import USER_ID
+from bench.systems.compressed import Compressed
 from bench.systems.seed import Seeder
 
 log = logging.getLogger("bench.ours")
 
 
-class Ours(PlainSearch):
+class Ours(Compressed):
     id = "ours"
-    query_memory = True
+    store_turn_keywords = True
 
     #: Seeding reads the whole history; retrying it after every later message once it failed
     #: spends calls that build nothing.
@@ -81,7 +82,7 @@ class Ours(PlainSearch):
 
     async def seed(self):
         self.seed_tries += 1
-        rows = self.log.rows("SELECT id, timestamp, content FROM messages WHERE user_id=? AND role='user' "
+        rows = self.log.rows("SELECT id, timestamp, content FROM kinmem_messages WHERE user_id=? AND role='user' "
                              "AND content != '' ORDER BY timestamp, id", USER_ID)
         if not rows:
             return
@@ -186,22 +187,15 @@ class Ours(PlainSearch):
             return "card"
         return "curated"
 
-    async def memory(self, question, asked_at, recent):
-        hits, latest = await self.lookup(question, recent)
-        text, ids = "", []
-        synth = self.synth
-        if synth is not None:
-            result = await synth.synthesize(question, USER_ID, raw_fragments=hits, recent_fragments=latest)
-            text = result.context
-            ids = self.ids(s for span in result.provenance for s in span.get("source_ids", ()))
-            for span in result.provenance:   # which part of memory supplied the text
-                kind = self.part_of(synth, result.context, span)
+    async def context(self, question, asked_at):
+        reply = await self.assembler.assemble(USER_ID, question, self.conversation.get_conversation_history())
+        if reply.memory is not None:
+            synth = self.synth
+            for span in reply.memory.provenance:   # which part of memory supplied the text
+                kind = self.part_of(synth, reply.memory.context, span)
                 self.parts[kind] = self.parts.get(kind, 0) + int(span.get("end", 0)) - int(span.get("start", 0))
-            self.parts["path:" + str(result.path)] = 1
-        if not text.strip() and hits:
-            text, ids = format_hits(hits), self.ids(h["id"] for h in hits[:6])
-        text = text.strip()
-        return (memory_section(text) if text else ""), ids
+            self.parts["path:" + str(reply.memory.path)] = 1
+        return reply.text, self.ids(reply.source_ids), reply.recent
 
 
 def build(system_id, ctx):

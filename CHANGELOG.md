@@ -7,6 +7,28 @@ every breaking change is listed here.
 
 ### Added
 
+- The reply context out of the box: `ContextAssembler(compressor).assemble(user_id, message,
+  history)` returns what the benchmarked `ours` put before the reply model, now from the
+  library instead of benchmark code: the recent window, the five newest summaries, a search of
+  the user's own conversation and the memory block (`ReplyContext`). Kinmem runs the search
+  itself: one `search_keywords` call (`SERVICE`, at most 256 tokens) picks the phrases, the log
+  finds the messages through the new `SearchableLog` protocol (`get_l1_aggregates`,
+  `search_messages`, `get_recent_messages`, `save_message_keywords`), and `kinmem.search` ranks
+  them. Each user message's phrases are stored as its keyword index, which later searches
+  match: at no extra call when the message is passed to `assemble` as its stored row, one
+  `search_keywords` call per message given to `index_message`. `ContextSettings(summaries=5,
+  recent_messages=60, index_keywords=True)` holds the measured defaults; `index_keywords=False`
+  stores nothing and calls no model for it. `prepare_context` and `synthesize` are unchanged
+  for applications that build their own context; `synthesize` without `raw_fragments` reads
+  only the profile.
+- `SQLiteConversationLog`, the reference `SearchableLog` on `sqlite3` (tables
+  `kinmem_messages`, `kinmem_summaries`, `kinmem_batches`) for applications without a chat
+  table of their own. `examples/sqlite_chat.py` and the benchmark host use it; an application
+  with its own chat history implements the protocol on its tables and copies nothing.
+- `benchmark/`: `ours`, `compressed` and the search baselines take their window, search
+  phrases, ranking and framing from kinmem; `tests/test_ours_context.py` checks on the stub
+  that `ours` gets byte for byte the context the harness assembled before (commit `995adad`).
+
 - Documentation rewritten around the two calls an application makes. The README shows
   "remember after a turn" and "recall before a reply" with what goes in and what comes out.
   New `docs/REFERENCE.md` (every public name, the host protocols with their transaction
@@ -41,6 +63,11 @@ every breaking change is listed here.
   the extra.
 
 ### Breaking
+
+- `examples/sqlite_chat.py` no longer defines its own `ChatLog`; use `SQLiteConversationLog`
+  (`append(user_id, role, content, *, timestamp=...)`, tables prefixed `kinmem_`, retry time
+  column `retry_at`). The benchmark host's database follows it, so checkpoint snapshots taken
+  before this change cannot be resumed (`--resume`).
 
 - `examples/chat_gateway.py` (an OpenAI SDK adapter that sent no reasoning level) is
   replaced by `examples/providers.py`, which runs the whole write and read cycle

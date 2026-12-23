@@ -13,7 +13,7 @@ import kinmem.sqlite_store
 from kinmem import ModelReply, ProfileConflict, QueryMemoryStores, SQLiteProfileStore
 from kinmem.sqlite_store import MIN_SQLITE_VERSION
 
-from conftest import profile_store
+from conftest import chat_log, profile_store
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -88,21 +88,21 @@ def host(monkeypatch):
 
 
 def queue_one_batch(host, seed=None):
-    log = host["ChatLog"]()
-    first = log.append("a", "2026-04-01", "user", "I'm Mel.")
+    log = chat_log()
+    first = log.append("a", "user", "I'm Mel.", timestamp="2026-04-01")
     if seed is None:
         host["create_profile"](log.profiles, "a", first)
     else:
         log.profiles.create_profile("a", seed)
-    log.append("a", "2026-04-01", "assistant", "Hello!")
-    log.append("a", "2026-04-02", "user", "My play opens on June 2.")
+    log.append("a", "assistant", "Hello!", timestamp="2026-04-01")
+    log.append("a", "user", "My play opens on June 2.", timestamp="2026-04-02")
     log.save_l1_batch("a", "Summary", log.get_messages_without_aggregate("a"), None, False,
                       update_memory=True, previous_originals=[])
     return log
 
 
 def queue_state(log):
-    return tuple(log.db.execute("SELECT COUNT(*), COALESCE(SUM(failures), 0) FROM batches").fetchone())
+    return tuple(log.db.execute("SELECT COUNT(*), COALESCE(SUM(failures), 0) FROM kinmem_batches").fetchone())
 
 
 class Writer:
@@ -187,7 +187,7 @@ async def test_a_profile_that_keeps_changing_is_reported_but_never_counted_or_dr
     rounds = store.settings.max_failures + 1
     for _ in range(rounds):
         with log.db:
-            log.db.execute("UPDATE batches SET retry_after=0")
+            log.db.execute("UPDATE kinmem_batches SET retry_at=0")
         await store.update_from_compression("a", log)
         assert queue_state(log) == (1, 0) and log.next_query_memory_batch("a") is None
     assert writer.calls == rounds * store.PROFILE_CONFLICT_ATTEMPTS
@@ -197,7 +197,7 @@ async def test_a_profile_that_keeps_changing_is_reported_but_never_counted_or_dr
     assert caplog.text.count("deferred: conflict 3 times in a row") == rounds
     writer.during = None
     with log.db:
-        log.db.execute("UPDATE batches SET retry_after=0")
+        log.db.execute("UPDATE kinmem_batches SET retry_at=0")
     await store.update_from_compression("a", log)
     assert queue_state(log) == (0, 0)
     log.db.close()

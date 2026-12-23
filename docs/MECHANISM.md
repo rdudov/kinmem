@@ -151,7 +151,7 @@ sequenceDiagram
     participant GW as Your ModelGateway
     participant PS as ProfileStore
 
-    App->>App: search this user's log → raw_fragments
+    App->>App: search this user's log → raw_fragments<br/>(ContextAssembler.assemble does it itself)
     App->>QMS: synthesize(question, user, raw_fragments, recent_fragments)
     QMS->>PS: load_profile (reparsed only if the version changed)
     QMS->>GW: memory_query_select · SERVICE (JSON schema)
@@ -171,7 +171,7 @@ sequenceDiagram
 
 | # | Step | Method | `purpose` · class | Module |
 | --- | --- | --- | --- | --- |
-| 1 | Search the authenticated user's log; your choice of method | your code | — | your code |
+| 1 | Search the authenticated user's log: with `ContextAssembler`, a model picks phrases and Kinmem searches through your `search_messages`; otherwise your own search | `assemble` or your code | `search_keywords` · `SERVICE` | `assembly.py`, `search.py` |
 | 2 | Choose existing record and event IDs, and up to two archive topics | `synthesize` | `memory_query_select` · `SERVICE` | `synthesis.py` |
 | 3 | Choose rows from those archive topics | `_select_archived` | `memory_archive_select` · `SERVICE` | `synthesis.py` |
 | 4 | Fit recent rows and hits into the reader budget, oldest to newest | `_raw_history_payload` | — | `synthesis.py` |

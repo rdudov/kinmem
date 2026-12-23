@@ -22,10 +22,10 @@ import re
 import uuid
 
 import numpy as np
+from kinmem.assembly import memory_section
 
 from bench.dataset import parse_ts
 from bench.llm import LLMError
-from bench.systems import memory_section
 from bench.systems.compressed import Compressed
 
 log = logging.getLogger("bench.emb_facts")

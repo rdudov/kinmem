@@ -10,11 +10,11 @@ The runnable programs are [`examples/quickstart.py`](../examples/quickstart.py),
 [`examples/sqlite_chat.py`](../examples/sqlite_chat.py) and
 [`examples/providers.py`](../examples/providers.py).
 
-- [Entry points](#entry-points): `QueryMemoryStores`, `QueryMemorySynthesizer`, `ContextCompressor`, `SQLiteProfileStore`
+- [Entry points](#entry-points): `ContextAssembler`, `QueryMemoryStores`, `QueryMemorySynthesizer`, `ContextCompressor`, `SQLiteConversationLog`, `SQLiteProfileStore`
 - [Results](#results): `MemorySynthesisResult` and provenance
 - [Models](#models): `ModelCall`, `ModelReply`, `ModelGateway`, model classes
-- [Host protocols](#host-protocols): `ConversationLog`, `BatchQueue`, `ProfileStore`, `ContextSource`
-- [Settings](#settings): `MemorySettings`, `WindowSettings`
+- [Host protocols](#host-protocols): `ConversationLog`, `SearchableLog`, `BatchQueue`, `ProfileStore`, `ContextSource`
+- [Settings](#settings): `MemorySettings`, `WindowSettings`, `ContextSettings`
 - [Row formats](#row-formats): history items, `raw_fragments`, `recent_fragments`, queued rows, profile JSON
 - [Exceptions](#exceptions)
 - [Events, logs and reason codes](#events-logs-and-reason-codes)
@@ -23,6 +23,47 @@ The runnable programs are [`examples/quickstart.py`](../examples/quickstart.py),
 - [Code map](#code-map)
 
 ## Entry points
+
+### `ContextAssembler`
+
+```python
+ContextAssembler(compressor: ContextCompressor, *, settings: ContextSettings | None = None,
+                 today: Callable[[], date] | None = None)
+async assemble(user_id: str, message: str | dict, history: list[dict]) -> ReplyContext
+async window(user_id: str, message: str | dict, history: list[dict]) -> tuple[list[dict], str]
+async index_message(user_id: str, message: dict, history: list[dict]) -> None
+```
+
+The reply model's context, assembled as the benchmarked `ours` was. The compressor's log must
+implement [`SearchableLog`](#searchablelog). `history` is the committed conversation before
+`message`, oldest first ([history items](#history-items)). `assemble`:
+
+1. `window`: `compressor.prepare_context` over `history`, with the newest
+   `ContextSettings.summaries` summaries; messages those summaries cover leave the window.
+2. One `search_keywords` call picks search phrases; `search_messages` finds the user's
+   messages; Kinmem ranks them (`kinmem.search.rank_hits`: both roles, every match, rows shown
+   whole in the window and `message` itself left out) and adds the `recent_messages` latest
+   messages for the reader.
+3. With a profile, `synthesize(message, user_id, raw_fragments=hits, recent_fragments=latest)`;
+   without one, or when it returns no text, the first six hits as dated raw lines.
+4. `ReplyContext.text` = the `(memory)` block, a blank line, the `(compressed context)` block of
+   summaries; either is left out when empty.
+
+`message` may be the text or the history item of its stored row; with a stored row and
+`index_keywords`, the phrases of step 2 are stored as that message's keyword index (no extra
+call). `index_message` indexes a user message you do not build a context for: one
+`search_keywords` call, none when `index_keywords` is off or the item has no durable source.
+
+```python
+@dataclass(frozen=True)
+class ReplyContext:
+    text: str                                # memory block, then summaries; "" if neither
+    recent: list[dict]                       # history items shown whole, oldest first
+    summary: str                             # the shown summaries, oldest first
+    memory: MemorySynthesisResult | None     # None without a profile
+    hits: list[dict]                         # search hits, best first
+    source_ids: tuple[int, ...]              # log IDs the memory block cites
+```
 
 ### `QueryMemoryStores`
 
@@ -188,6 +229,22 @@ skip messages that are neither visible nor summarized, it first summarizes them 
 `context_compression_l1` call) and reads the window again. Optional: a host that never lets
 the window outrun compression does not need it.
 
+### `SQLiteConversationLog`
+
+```python
+SQLiteConversationLog(connection: sqlite3.Connection, assistant_id: str, *, retry_seconds: float = 300,
+                      clock: Callable[[], float] = time.time)
+SQLiteConversationLog.append(user_id: str, role: str, content: str, *, timestamp: str | None = None,
+                             memory_context_only: bool = False, reply_to: int | None = None) -> dict
+```
+
+The reference [`SearchableLog`](#searchablelog) for an application without a message store of
+its own: tables `kinmem_messages`, `kinmem_summaries`, `kinmem_batches`, created if missing.
+`append` stores a committed message and returns its [history item](#history-items). Every
+write commits on its own. Search compares casefolded text in Python over the user's messages,
+as the benchmark host did: exact for every script, linear in the history. An application with
+its own chat table implements the protocol there instead of copying messages here.
+
 ### `SQLiteProfileStore`
 
 ```python
@@ -341,6 +398,22 @@ class ConversationLog(BatchQueue, Protocol):
 the new summary then rewrites the previous one from all its originals. Otherwise one new
 summary covers all the new rows, however many the pass selected.
 
+### `SearchableLog`
+
+```python
+class SearchableLog(ConversationLog, Protocol):
+    def get_l1_aggregates(self, user_id: str, limit: int) -> list[dict]: ...      # newest first: id, content
+    def search_messages(self, user_id: str, terms: list[str]) -> list[dict]: ...  # rows + keywords
+    def get_recent_messages(self, user_id: str, limit: int) -> list[dict]: ...    # newest first
+    def save_message_keywords(self, user_id: str, message_id: int, keywords: str) -> None: ...
+```
+
+Needed only for `ContextAssembler`. `search_messages` returns every message of the user whose
+`content` or stored `keywords` contains one of the casefolded `terms` (compare casefolded
+text); more rows are allowed, Kinmem checks each phrase itself. Rows are [log rows](#log-rows)
+plus `keywords`. Messages holding a persisted file block may be left out of search and of
+`get_recent_messages`; Kinmem drops them anyway.
+
 ### `BatchQueue`
 
 ```python
@@ -416,6 +489,15 @@ class WindowSettings:
     max_chars: int = 20_000     # soft character budget of the window
 ```
 
+```python
+@dataclass(frozen=True)
+class ContextSettings:
+    summaries: int = 5              # newest summaries above the recent window
+    recent_messages: int = 60       # latest messages the reader gets beside the hits
+    index_keywords: bool = True     # store each user message's search phrases as its keyword index
+```
+
+Pass `ContextSettings` as `ContextAssembler(compressor, settings=ContextSettings(...))`.
 Pass `MemorySettings` as `QueryMemoryStores(gateway, store, settings=MemorySettings(...))`,
 `WindowSettings` as `ContextCompressor(..., window=WindowSettings(...))`. The defaults are the
 measured configuration. `raw_history_input_tokens` has a floor of 1,000. An exchange is one
@@ -588,6 +670,7 @@ more than the model class. "JSON" replies may be bare or inside one Markdown cod
 | `memory_query_select` | `SERVICE` | read: choose records and events | `synthesis.synthesize` | 1,800 | yes | `{"record_ids": [...], "histories": [{"track_id": "t01", "event_ids": [...]}], "archive_topic_ids": [...]}` (the last only when the profile has an archive). Unusable: `path="raw"`. |
 | `memory_archive_select` | `SERVICE` | read: rows from requested archive topics | `synthesis._select_archived` | 1,800 | yes | `{"record_ids": [...], "histories": [...]}`. Failure: `fallback_reason="archive:..."`. |
 | `memory_raw_compact` | `READER` | read: a note from search hits | `synthesis.synthesize` | 5,096 | no | A short plain-text note citing `db:<id>`. Empty: `fallback_reason="raw_compaction:..."`. |
+| `search_keywords` | `SERVICE` | reply context: search phrases, and the keyword index of a user message | `search.search_phrases` (`ContextAssembler.assemble`, `index_message`) | 256 | yes | `{"main_topic": "...", "keywords": [...], "keywords_alt": [...]}`. Unusable: no search, an empty index. |
 
 The scripted gateways in [`examples/quickstart.py`](../examples/quickstart.py) and
 [`examples/sqlite_chat.py`](../examples/sqlite_chat.py) answer `memory_query_select`,
@@ -647,6 +730,9 @@ keys of its providers are required. With `session=` all calls share your `aiohtt
 | `profile_eviction.py` | Moving old rows into archive topics when the profile passes 80%; archive lookup before an edit. | `plan_eviction`, `lookup_topics`, `topic_id` |
 | `provenance.py` | Receipts for spans of the returned context. | `source_span`, `compact_spans`, `memory_diagnostics` |
 | `text.py` | Parsing JSON replies, file-block and memory markers, redacting inline images. | `parse_write_reply`, `PERSISTED_FILE_BLOCK` |
+| `assembly.py` | The reply context: window with summaries, search, memory block, raw fallback. | `ContextAssembler`, `ReplyContext`, `memory_section`, `summary_section` |
+| `search.py` | Search phrases from a model, literal ranking and excerpts, the raw fallback lines. | `search_phrases`, `rank_hits`, `format_hits`, `keyword_index` |
+| `sqlite_log.py` | The reference conversation log with search. | `SQLiteConversationLog` |
 | `sqlite_store.py` | The reference profile store. | `SQLiteProfileStore` |
 | `providers/adapter.py` | The shared request path of the adapters. | `Adapter`, `Route`, `Answer` |
 | `providers/deepseek.py`, `gemini.py`, `openrouter.py` | One provider each: request body and response parsing. | `DeepSeek`, `Gemini`, `OpenRouter` |

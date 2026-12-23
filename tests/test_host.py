@@ -9,7 +9,10 @@ import sqlite3
 import pytest
 
 from kinmem import ContextCompressor, MemorySettings, ModelReply, ProfileConflict, QueryMemoryStores, QueryMemorySynthesizer
+from kinmem.search import rank_hits
 from kinmem.window import source_id
+
+from conftest import chat_log
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -29,13 +32,13 @@ def records(log, uid="a"):
 
 
 def queued(log):
-    return log.db.execute("SELECT COUNT(*), COALESCE(SUM(failures), 0) FROM batches").fetchone()
+    return log.db.execute("SELECT COUNT(*), COALESCE(SUM(failures), 0) FROM kinmem_batches").fetchone()
 
 
 @pytest.mark.asyncio
 async def test_failure_between_profile_write_and_acknowledgment_leaves_neither(host):
     """The profile change and the acknowledgment roll back together; the retry applies the edit once."""
-    log = host["ChatLog"]()
+    log = chat_log()
     calls = []
 
     class Gateway(host["FixtureGateway"]):
@@ -43,9 +46,9 @@ async def test_failure_between_profile_write_and_acknowledgment_leaves_neither(h
             calls.append(call.purpose)
             return await super().complete(call)
 
-    first = log.append("a", "2026-01-01", "user", "I'm Mel.")
-    log.append("a", "2026-01-01", "assistant", "Hello!")
-    log.append("a", "2026-01-02", "user", "My play opens on June 2.")
+    first = log.append("a", "user", "I'm Mel.", timestamp="2026-01-01")
+    log.append("a", "assistant", "Hello!", timestamp="2026-01-01")
+    log.append("a", "user", "My play opens on June 2.", timestamp="2026-01-02")
     host["create_profile"](log.profiles, "a", first)
     with pytest.raises(sqlite3.IntegrityError):
         host["create_profile"](log.profiles, "a", first)
@@ -67,7 +70,7 @@ async def test_failure_between_profile_write_and_acknowledgment_leaves_neither(h
     assert tuple(queued(log)) == (1, 1)
     log.finish_query_memory_batch = finish
     with log.db:
-        log.db.execute("UPDATE batches SET retry_after=0")
+        log.db.execute("UPDATE kinmem_batches SET retry_at=0")
     for _ in range(2):      # the second call finds no head and changes nothing
         await store.update_from_compression("a", log)
     assert len(records(log)) == 2 and tuple(queued(log)) == (0, 0)
@@ -78,10 +81,10 @@ async def test_failure_between_profile_write_and_acknowledgment_leaves_neither(h
 @pytest.mark.asyncio
 async def test_changed_source_row_is_prepared_again_from_the_log(host):
     """A message edited while the writer runs is not published from its old text."""
-    log = host["ChatLog"]()
-    first = log.append("a", "2026-01-01", "user", "I'm Mel.")
-    log.append("a", "2026-01-01", "assistant", "Hello!")
-    edited = log.append("a", "2026-01-02", "user", "My play opens on June 2.")
+    log = chat_log()
+    first = log.append("a", "user", "I'm Mel.", timestamp="2026-01-01")
+    log.append("a", "assistant", "Hello!", timestamp="2026-01-01")
+    edited = log.append("a", "user", "My play opens on June 2.", timestamp="2026-01-02")
     host["create_profile"](log.profiles, "a", first)
     log.save_l1_batch("a", "Summary", log.get_messages_without_aggregate("a"), None, False,
                       update_memory=True, previous_originals=[])
@@ -93,7 +96,7 @@ async def test_changed_source_row_is_prepared_again_from_the_log(host):
             seen.append(message["text"])
             if len(seen) == 1:
                 with log.db:
-                    log.db.execute("UPDATE messages SET content=? WHERE id=?",
+                    log.db.execute("UPDATE kinmem_messages SET content=? WHERE id=?",
                                    ("My play opens on June 3.", edited["id"]))
             return ModelReply(json.dumps({"edits": [{
                 "action": "add_record", "subject": "Mel", "field": "Opening night",
@@ -107,8 +110,8 @@ async def test_changed_source_row_is_prepared_again_from_the_log(host):
 
 
 def test_source_must_match_owner_assistant_and_content(host):
-    log = host["ChatLog"]()
-    msg = log.append("a", "2026-02-01", "user", "A note")
+    log = chat_log()
+    msg = log.append("a", "user", "A note", timestamp="2026-02-01")
     assert source_id("a", "demo", msg) == msg["id"]
     assert source_id("b", "demo", msg) is None
     assert source_id("a", "other", msg) is None
@@ -117,7 +120,7 @@ def test_source_must_match_owner_assistant_and_content(host):
 
 
 def test_previews_redact_inline_image_and_bound_the_body(host):
-    log = host["ChatLog"]()
+    log = chat_log()
     comp = ContextCompressor(log, host["FixtureGateway"](), "demo")
     image = "data:image/png;base64,abc123"
     body = "x" * 2000
@@ -138,7 +141,7 @@ async def test_non_ascii_sources_round_trip_without_translation(host):
             assert value in call.prompt
             return ModelReply('{"record_ids":[],"histories":[]}')
 
-    log = host["ChatLog"]()
+    log = chat_log()
     host["create_profile"](log.profiles, "a", {"content": value, "id": 1, "role": "user", "timestamp": "2026-02-01"})
     store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     memory = await store.synthesize("What did I say?", "a")
@@ -153,8 +156,8 @@ async def test_a_held_handle_reads_a_recreated_profile_and_its_old_version_is_st
         async def complete(self, call):
             return ModelReply('{"record_ids":[],"histories":[]}')
 
-    log = host["ChatLog"]()
-    host["create_profile"](log.profiles, "a", log.append("a", "2026-04-01", "user", "I'm Mel."))
+    log = chat_log()
+    host["create_profile"](log.profiles, "a", log.append("a", "user", "I'm Mel.", timestamp="2026-04-01"))
     store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     assert "Mel" in (await store.synthesize("Who am I?", "a")).context
     payload, old_version = log.profiles.load_profile("a")
@@ -162,7 +165,7 @@ async def test_a_held_handle_reads_a_recreated_profile_and_its_old_version_is_st
         log.db.execute("DELETE FROM kinmem_profiles WHERE user_id='a'")
     with pytest.raises(LookupError):
         await store.synthesize("Who am I?", "a")
-    rae = log.append("a", "2026-04-02", "user", "I'm Rae.")
+    rae = log.append("a", "user", "I'm Rae.", timestamp="2026-04-02")
     host["create_profile"](log.profiles, "a", rae)
     memory = await store.synthesize("Who am I?", "a")
     assert "Rae" in memory.context and "Mel" not in memory.context
@@ -176,11 +179,11 @@ async def test_a_held_handle_reads_a_recreated_profile_and_its_old_version_is_st
 @pytest.fixture
 def pending(host):
     """A confirmed introduction followed by one new exchange in the queue."""
-    log = host["ChatLog"]()
-    seed = log.append("a", "2026-04-01", "user", "I'm Mel.")
+    log = chat_log()
+    seed = log.append("a", "user", "I'm Mel.", timestamp="2026-04-01")
     host["create_profile"](log.profiles, "a", seed)
-    log.append("a", "2026-04-01", "assistant", "Hello!")
-    log.append("a", "2026-04-02", "user", "My play opens on June 2.")
+    log.append("a", "assistant", "Hello!", timestamp="2026-04-01")
+    log.append("a", "user", "My play opens on June 2.", timestamp="2026-04-02")
     log.save_l1_batch("a", "Summary", log.get_messages_without_aggregate("a"), None, False,
                       update_memory=True, previous_originals=[])
     yield log
@@ -258,16 +261,16 @@ async def test_restore_and_change_archived_record(pending, fence):
     old, = [r for r in updated["records"] if r.get("superseded_by") == "date"]
     assert active["value"] == "June 2" and active["source_ids"] == ["db:3"]
     assert old["value"] == "May 10" and old["status"] == "historical"
-    assert log.db.execute("SELECT COUNT(*) FROM batches").fetchone()[0] == 0
+    assert log.db.execute("SELECT COUNT(*) FROM kinmem_batches").fetchone()[0] == 0
 
 
 def make_ready(log):
     with log.db:
-        log.db.execute("UPDATE batches SET retry_after=0")
+        log.db.execute("UPDATE kinmem_batches SET retry_at=0")
 
 
 def queue_second_batch(log, text="I start rehearsals on May 3."):
-    log.append("a", "2026-04-03", "user", text)
+    log.append("a", "user", text, timestamp="2026-04-03")
     log.save_l1_batch("a", "Summary 2", log.get_messages_without_aggregate("a"), None, False,
                       update_memory=True, previous_originals=[])
 
@@ -373,7 +376,7 @@ async def test_repeated_empty_replies_drop_the_batch_and_log_ids_without_text(ho
     await store.update_from_compression("a", log)                       # the next batch is processed at once
     assert tuple(queued(log)) == (0, 0)
     assert [r["value"] for r in records(log)] == ["I'm Mel.", "Scripted fact"]
-    texts = [row["content"] for row in log.rows("SELECT content FROM messages")]
+    texts = [row["content"] for row in log.rows("SELECT content FROM kinmem_messages")]
     for text in texts:
         assert text not in caplog.text and text not in repr(events)
 
@@ -450,7 +453,7 @@ async def test_a_head_already_at_max_failures_is_dropped_without_another_attempt
     log = pending
     snapshot = stored(log)
     with log.db:
-        log.db.execute("UPDATE batches SET failures=?", (failures,))
+        log.db.execute("UPDATE kinmem_batches SET failures=?", (failures,))
     queue_second_batch(log)
     events = []
     gateway = Scripted()        # would publish "Scripted fact" if it were asked
@@ -472,8 +475,8 @@ async def test_a_head_already_at_max_failures_is_dropped_without_another_attempt
 @pytest.mark.asyncio
 async def test_context_only_survives_summary_search_and_deduplication(host, pending):
     log = pending
-    log.db.execute("UPDATE messages SET memory_context_only=1 WHERE id=3")
-    row, = log.search("a", "play")
+    log.db.execute("UPDATE kinmem_messages SET memory_context_only=1 WHERE id=3")
+    row, = rank_hits(log.search_messages("a", ["play"]), ["play"])
     calls = {}
 
     class Gateway:
@@ -484,7 +487,7 @@ async def test_context_only_survives_summary_search_and_deduplication(host, pend
             return ModelReply("Note")
 
     compressor = ContextCompressor(log, Gateway(), log.assistant_id)
-    prepared = compressor._format_messages_for_compression(log.rows("SELECT * FROM messages ORDER BY id"))
+    prepared = compressor._format_messages_for_compression(log.rows("SELECT * FROM kinmem_messages ORDER BY id"))
     assert "User: I'm Mel." in prepared and "Assistant: Hello!" in prepared
     assert "Context only (unattributed): My play opens" in prepared
     store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
@@ -516,12 +519,12 @@ async def test_invalid_writer_replies_do_not_acknowledge_the_batch(pending, repl
 
     store = QueryMemoryStores(Gateway(), log.profiles).for_user("a")
     await store.update_from_compression("a", log)
-    assert log.db.execute("SELECT failures FROM batches").fetchone()[0] == 1
+    assert log.db.execute("SELECT failures FROM kinmem_batches").fetchone()[0] == 1
     assert before == stored(log)
 
 
 def test_seed_rejects_context_only_user_message(host):
-    log = host["ChatLog"]()
+    log = chat_log()
     with pytest.raises(ValueError):
         host["create_profile"](log.profiles, "a", {"role": "user", "memory_context_only": True})
     assert log.profiles.load_profile("a") is None

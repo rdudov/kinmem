@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from bench.systems import memory_section, message_line
+from kinmem.assembly import memory_section
+
+from bench.systems import message_line
 from bench.systems.compressed import Compressed
 from bench.systems.emb_facts import sentence_model
 

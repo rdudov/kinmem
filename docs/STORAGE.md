@@ -5,12 +5,14 @@ table; the library reads them through the [`ConversationLog`](REFERENCE.md#conve
 protocol you implement. What Kinmem adds is derived from them: summaries of old turns, a queue
 of message IDs waiting for the profile writer, and per-user profiles. Summaries and profiles
 retell what was said, so they are personal data too ([below](#where-personal-data-is)). All of
-it lives in **your** database, next to the chat.
+it lives in **your** database, next to the chat. An application without a chat table of its
+own can use Kinmem's reference `SQLiteConversationLog`, which keeps the messages, summaries
+and queue in `kinmem_messages`, `kinmem_summaries` and `kinmem_batches` with the fields below.
 
 ```mermaid
 flowchart LR
     subgraph host["Your database"]
-        M["messages<br/>(your chat table + 3 columns)"]
+        M["messages<br/>(your chat table + 4 columns)"]
         S["summaries<br/>(L1)"]
         Q["queue<br/>(message IDs only)"]
         subgraph lib["Kinmem tables (ProfileStore)"]
@@ -28,8 +30,8 @@ flowchart LR
 
 ## What your application stores
 
-You own these tables and their schema. The names below are those of
-[`examples/sqlite_chat.py`](../examples/sqlite_chat.py); use your own.
+You own these tables and their schema. Use your own names; `SQLiteConversationLog` uses the
+`kinmem_` tables named above.
 
 ### Messages: your existing chat table
 
@@ -46,6 +48,7 @@ table (or a side table keyed by message ID); do not copy messages elsewhere.
 | `memory_context_only` | boolean, default false | you | True for forwarded or unattributed text: shown as context, never used as the user's statement. |
 | `reply_to` | message ID or null | you | The message this one answers. |
 | `aggregate_id` | summary ID or null | `save_l1_batch` | Set when the message is covered by a summary. |
+| `keywords` | text, default empty | `save_message_keywords` | The user message's search phrases from a model, one per line; the reply-context search matches them as well as `content`. Only with `ContextAssembler`. |
 
 ### Summaries (L1)
 
@@ -117,14 +120,13 @@ summaries and queue, in one transaction. Delete the messages themselves accordin
 policy:
 
 ```sql
--- Fragment: SQLite, table names of examples/sqlite_chat.py for the host part.
--- That example serves one assistant; if your tables serve several, scope them by assistant too.
+-- Fragment: SQLite, table names of SQLiteConversationLog for the host part.
 BEGIN;
 DELETE FROM kinmem_profiles         WHERE assistant_id = :assistant AND user_id = :user;
 DELETE FROM kinmem_archive_topics   WHERE assistant_id = :assistant AND user_id = :user;
 DELETE FROM kinmem_compacted_events WHERE assistant_id = :assistant AND user_id = :user;
-DELETE FROM batches   WHERE uid = :user;
-DELETE FROM summaries WHERE uid = :user;
+DELETE FROM kinmem_batches          WHERE assistant_id = :assistant AND user_id = :user;
+DELETE FROM kinmem_summaries        WHERE assistant_id = :assistant AND user_id = :user;
 -- Then delete the user's messages, or keep them: rows with aggregate_id set are not summarized again.
 COMMIT;
 ```
@@ -145,17 +147,19 @@ JSON yourself (keeping the format) or delete and recreate the profile.
 
 Kinmem is designed to sit inside the database your chat already uses:
 
-1. Add `memory_context_only`, `reply_to` and `aggregate_id` to your message table.
+1. Add `memory_context_only`, `reply_to`, `aggregate_id` and `keywords` to your message table.
 2. Add a summaries table and a queue table (shapes above).
 3. Give `SQLiteProfileStore` the same connection, or implement `ProfileStore` on the same
    database (Postgres: three tables, `UPDATE … WHERE version = ?` for the version check; start
    a new profile at a version no earlier profile of that user had, for example from a sequence).
-4. Implement `ConversationLog` over those tables. `finish_query_memory_batch` opens one
+4. Implement `ConversationLog` (and `SearchableLog` for `ContextAssembler`) over those
+   tables. `finish_query_memory_batch` opens one
    transaction, checks the head, calls `publish` and deletes the batch: the profile write and
    the acknowledgment then commit or roll back together.
 
-`examples/sqlite_chat.py` creates its own `messages` table only because it is a standalone
-demo; in an application that table is the one you already have.
+`examples/sqlite_chat.py` keeps its messages in `SQLiteConversationLog` because it has no
+chat table of its own; an application that has one implements the protocols there and never
+copies its history into `kinmem_messages`.
 
 Back up the chat, summaries, queue and Kinmem tables together, and test upgrades on a copy:
 the profile format is unversioned in this alpha.

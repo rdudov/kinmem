@@ -59,7 +59,10 @@ them is a difference in memory, not in plumbing.
 | `ours` | `compressed` plus kinmem: a profile of dated records and stories selected for the probe, and the search hits read by a model, with source references |
 | `full` | the entire conversation up to the checkpoint, in the prompt. The upper bound and the cost reference; it gets no recent window because it already contains it |
 
-`ours` is kinmem through its public API. Its profile is created once, at `ours_seed_at`, from the
+`ours` is kinmem through its public API: its context is `kinmem.ContextAssembler.assemble`,
+the call an application makes before a reply, and
+[`tests/test_ours_context.py`](tests/test_ours_context.py) checks on the stub that it is byte
+for byte what this harness assembled itself before that recipe moved into the library. Its profile is created once, at `ours_seed_at`, from the
 user's messages so far ([`bench/systems/seed.py`](bench/systems/seed.py)), because kinmem never
 creates a profile by itself — a host enables memory for a user. From then on every rolling
 summary queues a writer batch, and the writer updates the profile as it would in production:
@@ -193,9 +196,13 @@ it now stands. The differences:
   log and the queue live in one SQLite database, and a profile write commits in the same
   transaction that acknowledges its batch, which removes the write race that lost three batches
   in the published run (`results/en-2026-12-22/FINDINGS.md` §2).
-* The profile seeding, the literal search, the recent window and the raw fallback were carried
-  over with their behaviour — window limits, five summaries, ranking, 220-character excerpts,
-  six fallback excerpts — but they are now this harness's code, not the application's.
+* The literal search, the recent window and the raw fallback were carried over with their
+  behaviour — window limits, five summaries, search phrases, ranking, 220-character excerpts,
+  six fallback excerpts — and are now kinmem's own `ContextAssembler`: the context `ours` gets is
+  what an application gets from `assemble`, on kinmem's reference `SQLiteConversationLog`. Each
+  user turn's search phrases are stored as its keyword index (one cheap `search_keywords` call
+  per replayed user turn, as in the published run; `store_turn_keywords = false` turns it off).
+  The profile seeding is still this harness's code.
 * `emb_facts` no longer loads a historical checkout of the application and ChromaDB; it carries
   the same prompts and the same add/skip/update/replace logic over an exact cosine search.
 * Four defects found during the published run are fixed: the first judge is checked before the

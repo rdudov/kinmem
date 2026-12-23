@@ -2,7 +2,8 @@
 
 Connecting Kinmem to a chat application, step by step. Each step links to the exact contract
 in the [Reference](REFERENCE.md). [`examples/sqlite_chat.py`](../examples/sqlite_chat.py) is a
-complete host to copy from: every protocol on one SQLite database in about 180 lines.
+complete host on Kinmem's reference SQLite log (`SQLiteConversationLog`), which an application
+without a message store of its own can use as it is.
 
 ## 0. Install
 
@@ -18,9 +19,12 @@ are in the source archive, not in the wheel.
 ## 1. Prepare your database
 
 Kinmem works on your existing chat table; it keeps no copy of messages
-([Storage](STORAGE.md)).
+([Storage](STORAGE.md)). Without a chat table, use `SQLiteConversationLog(connection,
+assistant_id)`: it creates `kinmem_messages`, `kinmem_summaries` and `kinmem_batches` and
+implements steps 1 and 2.
 
-- Add `memory_context_only`, `reply_to` and `aggregate_id` to your message rows.
+- Add `memory_context_only`, `reply_to`, `aggregate_id` and `keywords` (text, the keyword
+  index) to your message rows.
 - Add a summaries table and a queue table that holds message IDs.
 - Create profiles on the same connection: `SQLiteProfileStore(connection, assistant_id)`, or
   your own [`ProfileStore`](REFERENCE.md#profilestore) for another database.
@@ -29,7 +33,8 @@ Kinmem works on your existing chat table; it keeps no copy of messages
 
 Implement [`ConversationLog`](REFERENCE.md#conversationlog) (four methods plus
 `assistant_id`) and [`BatchQueue`](REFERENCE.md#batchqueue) (three methods) over those
-tables. The two rules that matter most:
+tables, and for the reply context the four `SearchableLog` methods (newest summaries, search,
+latest messages, keyword index; see `kinmem/contracts.py`). The two rules that matter most:
 
 - `save_l1_batch` stores the summary, marks its messages and queues their IDs in **one
   transaction**, and rolls back if another worker already marked any of them.
@@ -43,7 +48,7 @@ service (the example uses 300 seconds).
 
 ## 3. Create profiles
 
-Kinmem never creates a profile and never reads earlier history by itself. Your application
+Kinmem never creates a profile by itself. Your application
 enables memory for a user by storing a first profile, for example from a short introduction the
 user confirmed (see `create_profile` in [`quickstart.py`](../examples/quickstart.py)):
 
@@ -103,7 +108,17 @@ If your context window can outrun background compression, call
 summarizes any gap first and returns your own [`ContextSource`](REFERENCE.md#contextsource)
 window.
 
-## 7. Recall before each reply
+## 7. Build the reply context
+
+`await ContextAssembler(compressor).assemble(user_id, message, history)` returns the context
+the benchmarked `ours` measured: the recent turns, the five newest summaries, a search of the
+user's log that Kinmem runs itself (one fast-model call picks the phrases) and the memory
+block, as `ReplyContext.text` and `.recent`. Pass the new message as the entry of its stored
+row so it is not its own search hit and its phrases become its keyword index; with
+`ContextSettings(index_keywords=False)` no index is stored. For user messages you store
+without building a context, `index_message` indexes them with one fast-model call.
+
+Building the context yourself instead:
 
 ```python
 # Fragment
@@ -119,8 +134,8 @@ async def memory_for(user_id, message, hits, recent):
 ```
 
 - Search **only** the authenticated user's log; pass the best hits first in
-  [`raw_fragments`](REFERENCE.md#raw_fragments-and-recent_fragments). How you search is your
-  choice; [`sqlite_chat.py`](../examples/sqlite_chat.py) uses an exact substring.
+  [`raw_fragments`](REFERENCE.md#raw_fragments-and-recent_fragments), or leave them out to
+  read only the profile. `ContextAssembler` does this search for you.
 - Mark forwarded or unattributed messages `memory_context_only` in both lists.
 - Remove sensitive attachments and inline binary data before passing rows. Persisted file
   excerpts are recognized in the form `[FILE CONTENT name]`, newline, body, newline,

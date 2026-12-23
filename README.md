@@ -11,8 +11,10 @@ know what happened in May. Kinmem keeps a per-user profile of dated facts and st
 from the conversation, and before each reply returns a short block of relevant memory with
 the IDs of the messages behind it.
 
-Your application keeps the chat, the search and the model provider. Kinmem plugs in at two
-points: **after a turn** it updates memory, **before a reply** it recalls.
+Your application keeps the chat and the model provider. Kinmem plugs in at two points:
+**after a turn** it updates memory, **before a reply** it builds the reply model's context:
+recent turns, summaries of older ones, a search of the user's own conversation and the
+memory block.
 
 **Python 3.11+ · MIT · Alpha · No runtime dependencies (ready provider adapters: optional `aiohttp`)**
 
@@ -24,8 +26,9 @@ python -m pip install ".[providers]"    # plus the DeepSeek, Gemini and OpenRout
 ## Remember after a turn
 
 ```python
-# Fragment. `log` implements kinmem.ConversationLog over your chat database,
-# `connection` is that database, `gateway` is a ModelGateway (see "With real models").
+# Fragment. `log` implements kinmem.SearchableLog over your chat database, or is
+# kinmem.SQLiteConversationLog(connection, "my-bot") if you have none; `connection` is
+# that database, `gateway` is a ModelGateway (see "With real models").
 from kinmem import ContextCompressor, QueryMemoryStores, SQLiteProfileStore
 
 stores = QueryMemoryStores(gateway, SQLiteProfileStore(connection, log.assistant_id))
@@ -50,29 +53,34 @@ async def after_turn(user_id: str, committed_history: list[dict]) -> None:
 - **You get** nothing back. The result is in your database: a new summary, an updated
   profile. A failed batch is retried; its third failure drops it, with a log line and an event.
 
-## Recall before a reply
+## Build the reply context
 
 ```python
-# Fragment. `search` is your own search over this user's messages.
-async def recall(user_id: str, message: str) -> str:
-    profile = stores.for_user(user_id)
-    if profile is None:                      # no profile for this user
-        return ""
-    hits = search(user_id, message)          # [{"id", "timestamp", "role", "content"}, ...]
-    result = await profile.synthesize(message, user_id, raw_fragments=hits)
-    if result.path == "raw" or result.fallback_reason:
-        log_fallback(result.path, result.fallback_reason)
-    return result.context                    # give it to your answer model as untrusted data
+# Fragment. Same `compressor` as above.
+from kinmem import ContextAssembler
+
+assembler = ContextAssembler(compressor)
+
+async def reply_context(user_id: str, message: dict, committed_history: list[dict]):
+    # `message` is the user's new message, already in your log (with `_memory_source`).
+    context = await assembler.assemble(user_id, message, committed_history)
+    return context.text, context.recent    # system-prompt block, turns to show before the message
 ```
 
-- **You pass** the user's current message and, optionally, search hits from that user's log,
-  best first.
-- **It does**: a fast model chooses which profile records, story events and archived rows
-  matter for this message; another model reads the search hits and writes a short note citing
-  message IDs. Code
-  renders the stored facts and the note into one block.
-- **You get** a `MemorySynthesisResult`: `context` (at most 6,500 characters), `provenance`
-  (which characters came from which message IDs), `path` and `fallback_reason`.
+- **You pass** the user's new message and the committed conversation before it.
+- **It does** what the benchmarked `ours` did: keeps the recent turns not covered by a
+  summary, adds the five newest summaries, asks a fast model for search phrases and searches
+  this user's log itself (your `search_messages`), lets a model choose profile records, story
+  events and archived rows and read the search hits, and renders it all with message IDs.
+  The message's search phrases are stored as its keyword index for later searches
+  (`ContextSettings(index_keywords=False)` turns that off).
+- **You get** a `ReplyContext`: `text` (memory block, then summaries), `recent` (the turns to
+  show whole), the `memory` result with `provenance`, the search `hits` and `source_ids`.
+
+An application that builds its own context can still call
+`compressor.prepare_context(...)` and `stores.for_user(user_id).synthesize(message, user_id)`;
+`synthesize` takes your own search hits as `raw_fragments` if you have them, and reads only
+the profile without them.
 
 The stages use **different models, not one strong model for everything**: a fast model
 chooses what to recall (`gemini-3.1-flash-lite`), a cheap reasoning model summarizes and
@@ -84,7 +92,7 @@ writes the profile (`deepseek-flash`), a long-context model reads search hits
 
 ```sh
 python examples/quickstart.py     # create a profile, recall a train booking with its sources
-python examples/sqlite_chat.py    # 20 turns through SQLite: summarize, write a fact, recall it
+python examples/sqlite_chat.py    # 20 turns through SQLite: summarize, write a fact, build a reply context
 ```
 
 Both run on a **scripted gateway**: instead of calling a model, it returns a fixed reply for
@@ -92,8 +100,9 @@ each `call.purpose`. That proves the plumbing — your log, queue, transactions,
 validation and source references — and nothing about memory quality. The scripted replies are
 also the format a real model must produce for each purpose, for example
 `{"record_ids": [...], "histories": []}` for selection and `{"edits": [...]}` for the writer.
-[`sqlite_chat.py`](examples/sqlite_chat.py) is a complete single-file host: log, summaries,
-queue and profiles in one SQLite database.
+[`sqlite_chat.py`](examples/sqlite_chat.py) is a complete single-file host on Kinmem's
+reference SQLite log: messages, summaries, queue and profiles in one database, and the reply
+context with the built-in search.
 
 ## With real models
 

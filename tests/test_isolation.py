@@ -10,7 +10,7 @@ import pytest
 
 from kinmem import ModelReply, QueryMemoryStores, SQLiteProfileStore
 
-from conftest import profile_store
+from conftest import chat_log, profile_store
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
@@ -89,17 +89,17 @@ def host(monkeypatch):
 
 def test_two_users_of_two_assistants_with_the_same_ids(host):
     """Assistants `demo` and `other` both know users 1 and 2; only demo's user 1 gets the new fact."""
-    log = host["ChatLog"]()
+    log = chat_log()
     other = SQLiteProfileStore(log.db, "other")
     first = {}
     for uid in ("1", "2"):
-        first[uid] = log.append(uid, "2026-04-01", "user", f"I'm user {uid}.")
+        first[uid] = log.append(uid, "user", f"I'm user {uid}.", timestamp="2026-04-01")
         host["create_profile"](log.profiles, uid, first[uid])
         other.create_profile(uid, profile(f"other {uid}"))
     before = {(store.assistant_id, uid): store.load_profile(uid) for store in (log.profiles, other)
               for uid in ("1", "2")}
-    log.append("1", "2026-04-01", "assistant", "Hello!")
-    log.append("1", "2026-04-02", "user", "My play opens on June 2.")
+    log.append("1", "assistant", "Hello!", timestamp="2026-04-01")
+    log.append("1", "user", "My play opens on June 2.", timestamp="2026-04-02")
     log.save_l1_batch("1", "Summary", log.get_messages_without_aggregate("1"), None, False,
                       update_memory=True, previous_originals=[])
 

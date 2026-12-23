@@ -115,6 +115,32 @@ class ConversationLog(BatchQueue, Protocol):
         """
 
 
+class SearchableLog(ConversationLog, Protocol):
+    """What `kinmem.ContextAssembler` needs beyond L1 compression: summaries to show, search, a keyword index.
+
+    Rows carry `id`, `timestamp` (ISO text), `role`, `content` and `memory_context_only`, and
+    only ever belong to this user and this log's assistant. `kinmem.SQLiteConversationLog` is
+    the reference implementation; a host with its own message table implements these on it.
+    """
+
+    def get_l1_aggregates(self, user_id: str, limit: int) -> list[dict]:
+        """The user's newest `limit` L1 summaries, newest first, each with `id` and `content`."""
+
+    def search_messages(self, user_id: str, terms: list[str]) -> list[dict]:
+        """Every message of the user whose `content` or keyword index contains one of `terms`.
+
+        `terms` are casefolded; compare with the casefolded text (`str.casefold`). Rows add
+        `keywords`, the stored index text. Returning more rows is allowed (an FTS prefilter, say):
+        Kinmem checks each phrase itself, so missing a match is the only error.
+        """
+
+    def get_recent_messages(self, user_id: str, limit: int) -> list[dict]:
+        """The user's latest `limit` messages by (`timestamp`, `id`), newest first."""
+
+    def save_message_keywords(self, user_id: str, message_id: int, keywords: str) -> None:
+        """Store `keywords` as the keyword index of the user's message `message_id` (replace any earlier)."""
+
+
 # ---------------------------------------------------------------------------
 # Profiles (host storage)
 # ---------------------------------------------------------------------------
@@ -182,6 +208,19 @@ class MemorySettings:
     profile_row_selection: bool = False
     # Counted failures after which a queued batch is dropped unwritten (event "memory.profile"/"dropped").
     max_failures: int = 3
+
+
+@dataclass(frozen=True)
+class ContextSettings:
+    """How `kinmem.ContextAssembler` builds the reply context. Defaults are the measured `ours`."""
+
+    # Newest L1 summaries shown above the recent window.
+    summaries: int = 5
+    # Latest messages the reader gets beside the search hits (only when there are search phrases).
+    recent_messages: int = 60
+    # Store each user message's search phrases as its keyword index, so later searches match them.
+    # Off: nothing is stored and `index_message` calls no model.
+    index_keywords: bool = True
 
 
 @dataclass(frozen=True)

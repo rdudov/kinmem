@@ -6,8 +6,9 @@ Base of `plain_search`, `plain_fts`, `emb_rag`, `emb_facts` and `ours`:
 * after every assistant message kinmem's `ContextCompressor.compress_context_background`
   turns the oldest turns that left the window into a dated L1 summary (the `writer` role),
   where a chat service would schedule it after each completed turn;
-* at answer time `ContextCompressor.prepare_context` returns what goes into the prompt: the
-  five newest summaries and the recent messages they do not cover.
+* at answer time `ContextAssembler.window` returns what goes into the prompt: the five
+  newest summaries and the recent messages they do not cover (the window `ours` gets from
+  `ContextAssembler.assemble`).
 
 The recent messages chosen this way replace the harness's fixed window in the answer frame
 (MemoryBlock.window).
@@ -15,10 +16,12 @@ The recent messages chosen this way replace the harness's fixed window in the an
 
 from __future__ import annotations
 
-from kinmem import ContextCompressor
+from kinmem import ContextAssembler, ContextCompressor, ContextSettings
+from kinmem.assembly import join_sections, summary_section
 
-from bench.host import USER_ID, ChatLog, Conversation, Gateway, search_terms, visible_rows
-from bench.systems import MemoryBlock, System, compressed_section, join_sections
+from bench import clock
+from bench.host import USER_ID, ChatLog, Conversation, Gateway, visible_rows
+from bench.systems import MemoryBlock, System
 
 
 class Compressed(System):
@@ -32,6 +35,9 @@ class Compressed(System):
         self.conversation = Conversation(self.log)
         self.compressor = ContextCompressor(self.log, self.gateway, self.log.assistant_id,
                                             memory_stores=self.memory_stores())
+        self.assembler = ContextAssembler(
+            self.compressor, today=clock.today,
+            settings=ContextSettings(index_keywords=bool(ctx.cfg.get("store_turn_keywords", True))))
         self.row_to_msg: dict[int, str] = {}
         self.parts: dict = {}
 
@@ -39,35 +45,30 @@ class Compressed(System):
         """kinmem.QueryMemoryStores for the compressor; None keeps the conversation without a profile."""
         return None
 
-    def history(self, n: int) -> list[dict]:
-        return [{"role": m.role, "content": m.text} for m in self.messages[-n:]] if n else []
-
     async def ingest(self, message):
-        terms = None
-        if self.store_turn_keywords and message.role == "user" and self.ctx.cfg.get("store_turn_keywords", True):
-            terms = await search_terms(self.ctx.client, message.text, self.history(4))
-        row = self.log.append(message.role, message.text, message.ts, terms)
-        self.conversation.add(row, message.role, message.text, message.ts)
+        before = self.conversation.get_conversation_history()
+        entry = self.conversation.add(self.log.add(message.role, message.text, message.ts))
+        row = entry["id"]
+        if self.store_turn_keywords:
+            # kinmem's keyword index of a user turn (one SERVICE call; off with store_turn_keywords=false).
+            await self.assembler.index_message(USER_ID, entry, before)
         self.row_to_msg[row] = message.id
         self.messages.append(message)
         await self.after_insert(message, row)
         if message.role == "assistant":
             # Background in a chat service; awaited here so the replay is deterministic in order.
-            await self.compressor.compress_context_background(USER_ID, self.conversation.get_conversation_history(USER_ID))
+            await self.compressor.compress_context_background(USER_ID, self.conversation.get_conversation_history())
 
     async def after_insert(self, message, row: int) -> None:
         pass
 
-    async def window(self, question: str):
-        """The recent messages and summaries kinmem puts before this question."""
-        recent, summary = await self.compressor.prepare_context(USER_ID, self.conversation, question)
-        ids = [self.row_to_msg[m["_memory_source"]["id"]] for m in recent
-               if m["_memory_source"]["id"] in self.row_to_msg]
-        return ids, (compressed_section(summary) if summary else ""), recent
+    def window_ids(self, recent) -> list[str]:
+        return [self.row_to_msg[m["_memory_source"]["id"]] for m in recent
+                if m["_memory_source"]["id"] in self.row_to_msg]
 
     def rebuild_row_map(self, messages) -> int:
         """Map restored log rows back to dataset messages; rows are written in dataset order."""
-        rows = self.log.rows("SELECT id, role, content FROM messages ORDER BY id")
+        rows = self.log.rows("SELECT id, role, content FROM kinmem_messages ORDER BY id")
         if len(rows) > len(messages) or any((r["role"], r["content"]) != (m.role, m.text)
                                             for r, m in zip(rows, messages)):
             raise ValueError("the restored log and the dataset disagree")
@@ -93,11 +94,16 @@ class Compressed(System):
         """The memory block of the system (none for `compressed`)."""
         return "", []
 
-    async def recall(self, question, asked_at):
-        window, summary, recent = await self.window(question)
-        self.parts = {}
+    async def context(self, question: str, asked_at) -> tuple[str, list[str], list[dict]]:
+        """The block, its cited dataset ids and the recent messages: kinmem's window plus this system's memory."""
+        recent, summary = await self.assembler.window(USER_ID, question, self.conversation.get_conversation_history())
         text, ids = await self.memory(question, asked_at, recent)
-        return MemoryBlock(join_sections(text, summary), ids, window=window, parts=dict(self.parts))
+        return join_sections(text, summary_section(summary) if summary else ""), ids, recent
+
+    async def recall(self, question, asked_at):
+        self.parts = {}
+        text, ids, recent = await self.context(question, asked_at)
+        return MemoryBlock(text, ids, window=self.window_ids(recent), parts=dict(self.parts))
 
 
 def build(system_id, ctx):

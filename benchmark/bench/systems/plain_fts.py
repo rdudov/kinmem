@@ -20,10 +20,10 @@ import sqlite3
 from datetime import datetime
 
 import snowballstemmer
+from kinmem.assembly import memory_section
+from kinmem.search import history_search_terms
 from kinmem.text import FILE_START
 
-from bench.host import history_search_terms
-from bench.systems import memory_section
 from bench.systems.plain_search import PlainSearch
 
 TOKEN = re.compile(r"\w+", re.UNICODE)
@@ -111,7 +111,7 @@ class PlainFts(PlainSearch):
         """
         if self.fts.roles != "both" or self.fts.width:
             return await super().memory(question, asked_at, recent)
-        hits, _latest = await self.lookup(question, recent)
+        hits = await self.lookup(question, recent)
         hits = sorted(hits, key=lambda h: str(h.get("timestamp") or ""))  # chronological, as the vector baseline
         lines = []
         for hit in hits:
