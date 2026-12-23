@@ -236,6 +236,12 @@ being deleted: the report and `audit.py` read the kept slice, while the actual s
 run and the used share of each role's `max_calls` budget are counted from every row, superseded
 ones included. The report says how many such calls a run carries.
 
+`max_calls` bounds requests, not answers: a re-sampled empty or cut-off reply, a retried transport
+error and a request the provider refused each count as one, are checked against the budget before
+they are sent, and each leaves its own `cached=0` row. A run therefore stops at the limit rather
+than one retry chain past it, and the used share is the same number inside the process and after
+the usage log is reopened. A cache hit is free and counts for nothing.
+
 A cached judge reply that yields no verdict on the rubric — text that does not parse, or a parsed
 score that is not a point on the scale — is asked again past the cache. Otherwise that one reply
 would be handed back on every rerun and the cell could never be recovered.

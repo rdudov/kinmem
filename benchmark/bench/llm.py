@@ -321,8 +321,6 @@ class LLMClient:
         if row:
             call_id = self._log(role, row[1], True, True, row[2], row[3], row[4])
             return Completion(row[0], row[1], row[2], row[3], row[4], True, call_id)
-        self._check_budget(role)
-        self.real_calls[role] = self.real_calls.get(role, 0) + 1
         backend = self.backends[role]
         result, last_error = None, None
         quota_waited = 0.0
@@ -330,6 +328,13 @@ class LLMClient:
             attempt = -1
             while attempt < self.retries:
                 attempt += 1
+                # Every attempt is a request of its own: it is charged for, it leaves one
+                # `cached=0` row behind, and so it is checked against the role's budget and counted
+                # here, at the send boundary, rather than once per `complete` call. Counting the
+                # first attempt only let a retried reply spend past `max_calls` and left the
+                # in-process counter below what reopening the usage log restores.
+                self._check_budget(role)
+                self.real_calls[role] = self.real_calls.get(role, 0) + 1
                 started = time.monotonic()
                 try:
                     raw = {}
@@ -363,6 +368,7 @@ class LLMClient:
                     continue
                 except (httpx.HTTPError, KeyError, IndexError, ValueError) as exc:
                     last_error = exc
+                    latency = (time.monotonic() - started) * 1000
                     trace.setdefault("transport_errors", []).append(f"{type(exc).__name__}: {str(exc)[:200]}")
                     status = getattr(getattr(exc, "response", None), "status_code", None)
                     if is_quota(exc, status) and quota_waited < self.quota_max_wait:
@@ -379,14 +385,15 @@ class LLMClient:
                         attempt -= 1
                         await asyncio.sleep(wait)
                         continue
+                    # The request left the machine and failed there: it gets its own row, like every
+                    # other attempt, so the log carries one `cached=0` row per counted request.
+                    self._log(role, backend.model, False, False, 0, 0, latency, repr(exc)[:500])
                     if status is not None and status < 500 and status not in (408, 409, 429):
                         break  # a client error does not improve on retry
                     if attempt < self.retries:
                         await asyncio.sleep(min(60.0, 2 ** attempt) * (0.5 + random.random()))
         if result is None:
             trace["error"] = repr(last_error)[:500]
-            if not (prod_like and "text" in trace):  # a prod-like empty/cut reply is already logged above
-                self._log(role, backend.model, False, False, 0, 0, 0, repr(last_error)[:500])
             raise LLMError(f"role {role}: {last_error!r}")
         text, model, tin, tout, cut_off = result
         # an empty or cut-off completion is a failure: caching it would freeze the damage into every rerun

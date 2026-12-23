@@ -51,8 +51,8 @@ every breaking change is listed here.
   version is unchanged, read archived topics), addressed by assistant and user ID.
   A version is never given to the same user twice, also after the profile is deleted
   and created again, so a running handle reads the new profile and a write prepared on
-  the old one is refused; `SQLiteProfileStore` starts each profile at a random 62-bit
-  version. `SQLiteProfileStore` is a reference on the standard library's `sqlite3` and needs
+  the old one is refused; `SQLiteProfileStore` meets that by starting each profile at a
+  random 62-bit version, which repeats an earlier one only with negligible probability. `SQLiteProfileStore` is a reference on the standard library's `sqlite3` and needs
   SQLite 3.26 or later. The file backend is gone: profile and archive files, lock
   files, `fcntl`, atomic file replacement and the path registry with its file
   identity checks. Kinmem no longer needs a POSIX filesystem.

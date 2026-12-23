@@ -202,7 +202,8 @@ later (`RuntimeError` otherwise) and refuses a connection opened with `autocommi
 commits on its own.
 
 `create_profile` stores a first profile at a random 62-bit version, so a profile deleted and
-created again does not reuse a version a running handle still holds. It is not part of the protocol: the
+created again practically never restarts at a version a running handle still holds: the draw
+makes a repeat negligibly unlikely rather than impossible. It is not part of the protocol: the
 library never creates profiles, your application does. It never replaces an existing
 profile (`sqlite3.IntegrityError`). See [the profile format](#profile-json).
 

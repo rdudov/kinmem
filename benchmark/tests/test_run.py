@@ -9,7 +9,7 @@ import pytest
 
 from bench import judge as judging
 from bench.dataset import Message, Question, UserData
-from bench.llm import Completion, LLMClient, stub_config, supersede_usage, tags
+from bench.llm import BudgetExceeded, Completion, LLMClient, stub_config, supersede_usage, tags
 from bench.run import Runner, parse_args
 from bench.systems import MemoryBlock
 
@@ -168,3 +168,78 @@ def test_the_report_counts_only_the_calls_whose_work_the_run_kept(tmp_path):
     kept = [dict(r) for r in run.db.execute("SELECT * FROM usage WHERE superseded=0")]
     assert kept == []
     assert run.db.execute("SELECT count(*) FROM usage").fetchone() == (1,)
+
+
+class CountingBackend:
+    """Replays scripted replies and counts the requests that reached it."""
+
+    def __init__(self, *replies, tokens=(23, 8)):
+        self.replies, self.requests, self.tokens = list(replies), 0, tokens
+        self.model, self.cfg = "scripted", {"backend": "stub"}
+
+    async def call(self, messages, max_tokens, temperature, json_schema):
+        self.requests += 1
+        text = self.replies[min(self.requests, len(self.replies)) - 1]
+        return text, self.model, self.tokens[0], self.tokens[1], False
+
+
+def budget_client(tmp_path, backend, *, max_calls, retries):
+    """A client whose `answer` role is the scripted backend, with the given budget and retries."""
+    config = stub_config()
+    config["llm"] = {**config["llm"], "retries": retries}
+    config["roles"]["answer"] = {**config["roles"]["answer"], "max_calls": max_calls}
+    client = LLMClient(config, tmp_path / "cache.sqlite", usage_db=tmp_path / "usage.sqlite")
+    client.backends["answer"] = backend
+    return client
+
+
+def restored_calls(tmp_path, role="answer"):
+    """What a new process makes of the used budget after reopening the usage log."""
+    fresh = LLMClient(stub_config(), tmp_path / "cache-reopen.sqlite", usage_db=tmp_path / "usage.sqlite")
+    used = fresh.real_calls.get(role, 0)
+    fresh.usage.close()
+    return used
+
+
+def ask(client, text, **kw):
+    return asyncio.run(client.complete("answer", [{"role": "user", "content": text}], **kw))
+
+
+def uncached_rows(client):
+    return list(client.usage.execute("SELECT ok, input_tokens, output_tokens FROM usage WHERE cached=0"))
+
+
+def test_one_answered_request_spends_exactly_one_call_of_the_budget(tmp_path):
+    backend = CountingBackend("Leeds")
+    client = budget_client(tmp_path, backend, max_calls=1, retries=1)
+    assert ask(client, "where?").text == "Leeds"
+    assert backend.requests == 1
+    assert client.real_calls["answer"] == 1
+    client.usage.close()
+    assert restored_calls(tmp_path) == 1, "the log must restore the same used share"
+
+
+def test_an_empty_reply_is_not_re_sampled_past_the_exhausted_budget(tmp_path):
+    # KM2051-R4: the budget used to be checked once per `complete`, so a re-sampled empty reply
+    # made a second paid request with no call left, and the process counter stayed below what
+    # reopening the log restored.
+    backend = CountingBackend("", "Leeds")
+    client = budget_client(tmp_path, backend, max_calls=1, retries=1)
+    with pytest.raises(BudgetExceeded):
+        ask(client, "where?")
+    assert backend.requests == 1, "the empty reply already spent the only call of the budget"
+    assert client.real_calls["answer"] == 1
+    assert uncached_rows(client) == [(0, 23, 8)], "the empty reply is on record with its tokens"
+    client.usage.close()
+    assert restored_calls(tmp_path) == 1
+
+
+def test_a_re_sampled_reply_within_the_budget_is_counted_as_its_own_request(tmp_path):
+    backend = CountingBackend("", "Leeds")
+    client = budget_client(tmp_path, backend, max_calls=2, retries=1)
+    assert ask(client, "where?").text == "Leeds"
+    assert backend.requests == 2, "the empty reply is re-sampled while the budget allows it"
+    assert client.real_calls["answer"] == 2
+    assert uncached_rows(client) == [(0, 23, 8), (1, 23, 8)], "one row per request, failure included"
+    client.usage.close()
+    assert restored_calls(tmp_path) == 2
