@@ -202,6 +202,9 @@ it now stands. The differences:
   what an application gets from `assemble`, on kinmem's reference `SQLiteConversationLog`. Each
   user turn's search phrases are stored as its keyword index (one cheap `search_keywords` call
   per replayed user turn, as in the published run; `store_turn_keywords = false` turns it off).
+  The replay indexes through `index_message` because probes are asked as text and never written
+  to the log; an application that passes the stored message to `assemble` gets the same index
+  from the reply's own `search_keywords` call.
   The profile seeding is still this harness's code.
 * `emb_facts` no longer loads a historical checkout of the application and ChromaDB; it carries
   the same prompts and the same add/skip/update/replace logic over an exact cosine search.

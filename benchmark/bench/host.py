@@ -97,7 +97,7 @@ class ChatLog(SQLiteConversationLog):
 
     def release_deferred(self) -> int:
         """Make deferred batches due now: a checkpoint drains the queue at a fixed replay time."""
-        with self.db:
+        with self._transaction():
             return self.db.execute("UPDATE kinmem_batches SET retry_at=0 WHERE user_id=? AND retry_at>0",
                                    (USER_ID,)).rowcount
 

@@ -23,7 +23,9 @@ every breaking change is listed here.
   only the profile.
 - `SQLiteConversationLog`, the reference `SearchableLog` on `sqlite3` (tables
   `kinmem_messages`, `kinmem_summaries`, `kinmem_batches`) for applications without a chat
-  table of their own. `examples/sqlite_chat.py` and the benchmark host use it; an application
+  table of their own; each write is atomic with the default transaction control,
+  `isolation_level=None` or `autocommit=True`, and joins a transaction the caller holds.
+  `examples/sqlite_chat.py` and the benchmark host use it; an application
   with its own chat history implements the protocol on its tables and copies nothing.
 - `benchmark/`: `ours`, `compressed` and the search baselines take their window, search
   phrases, ranking and framing from kinmem; `tests/test_ours_context.py` checks on the stub

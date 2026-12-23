@@ -50,8 +50,8 @@ implement [`SearchableLog`](#searchablelog). `history` is the committed conversa
    summaries; either is left out when empty.
 
 `message` may be the text or the history item of its stored row; with a stored row and
-`index_keywords`, the phrases of step 2 are stored as that message's keyword index (no extra
-call). `index_message` indexes a user message you do not build a context for: one
+`index_keywords`, the phrases of step 2 are stored as that message's keyword index: the same
+call with the same inputs `index_message` would make, so an answered turn costs no extra call. `index_message` indexes a user message you do not build a context for: one
 `search_keywords` call, none when `index_keywords` is off or the item has no durable source.
 
 ```python
@@ -241,7 +241,9 @@ SQLiteConversationLog.append(user_id: str, role: str, content: str, *, timestamp
 The reference [`SearchableLog`](#searchablelog) for an application without a message store of
 its own: tables `kinmem_messages`, `kinmem_summaries`, `kinmem_batches`, created if missing.
 `append` stores a committed message and returns its [history item](#history-items). Every
-write commits on its own. Search compares casefolded text in Python over the user's messages,
+write is atomic with the default transaction control, `isolation_level=None` or
+`autocommit=True`: it commits or rolls back as a whole on its own, or joins the transaction
+already open on the connection; `autocommit=False` is refused (`ValueError`). Search compares casefolded text in Python over the user's messages,
 as the benchmark host did: exact for every script, linear in the history. An application with
 its own chat table implements the protocol there instead of copying messages here.
 

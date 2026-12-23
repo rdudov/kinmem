@@ -1,5 +1,6 @@
 """The reply context: window, summaries, the built-in search of the user's own log, the memory block."""
 
+import hashlib
 import json
 import sqlite3
 from datetime import date
@@ -106,6 +107,34 @@ async def test_a_stored_message_is_not_its_own_hit_and_is_indexed_without_anothe
     assert reply.hits == [] and gateway.purposes() == ["search_keywords"]
     stored, = log._rows("SELECT keywords FROM kinmem_messages WHERE id=?", question["id"])
     assert stored["keywords"] == "train\nnight train"
+
+
+@pytest.mark.parametrize("index_keywords", [True, False])
+@pytest.mark.asyncio
+async def test_an_answered_turn_stores_the_index_index_message_would_store(index_keywords):
+    # The reply depends on the whole prompt, so equal indexes mean equal inputs to the one call.
+    def reply(call):
+        digest = hashlib.sha256(call.prompt.encode()).hexdigest()[:8]
+        return json.dumps({"main_topic": "trains", "keywords": [f"phrase {digest}"], "keywords_alt": []})
+
+    stored = {}
+    for path in ("assemble", "index_message"):
+        gateway = Gateway(search_keywords=reply)
+        log, assembler = memory(gateway, settings=ContextSettings(index_keywords=index_keywords))
+        history = turns(log, "a", "I booked the night train.", "Good.", "To Leeds.", "Noted.")
+        question = log.append("a", "user", "Is the night train late?", timestamp="2026-01-09")
+        if path == "assemble":
+            await assembler.assemble("a", question, history)
+        else:
+            await assembler.index_message("a", question, history)
+        stored[path] = log._rows("SELECT keywords FROM kinmem_messages WHERE id=?", question["id"])[0]["keywords"]
+        stored[path + " calls"] = gateway.purposes().count("search_keywords")
+    if index_keywords:
+        assert stored["assemble"] == stored["index_message"] and stored["assemble"].startswith("trains\nphrase ")
+        assert stored["assemble calls"] == stored["index_message calls"] == 1
+    else:
+        assert stored["assemble"] == stored["index_message"] == ""
+        assert (stored["assemble calls"], stored["index_message calls"]) == (1, 0)   # the reply's own search
 
 
 @pytest.mark.asyncio
