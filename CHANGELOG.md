@@ -85,6 +85,16 @@ every breaking change is listed here.
   usage as a `("kinmem.providers", "call")` event. CI runs the tests without and with
   the extra.
 
+### Fixed
+
+- `SQLiteConversationLog` and `SQLiteProfileStore` roll back their own transaction when `COMMIT`
+  fails (for example `database is locked` while another connection reads). Before, the
+  connection stayed inside the transaction: the next write returned success as a savepoint and
+  was lost when the connection closed. Both stores share one transaction helper.
+- `bench.run --resume` checks every `ours` snapshot against the current host's tables before it
+  changes anything in the run, and refuses an old-format snapshot with a message to start the
+  run again. Before, it began restoring and failed with `no such table: kinmem_messages`.
+
 ### Breaking
 
 - `compress_context_background(user_id, turn)`: store the finished turn (the user's message
@@ -109,7 +119,7 @@ every breaking change is listed here.
 - `examples/sqlite_chat.py` no longer defines its own `ChatLog`; use `SQLiteConversationLog`
   (`append(user_id, role, content, *, timestamp=...)`, tables prefixed `kinmem_`, retry time
   column `retry_at`). The benchmark host's database follows it, so checkpoint snapshots taken
-  before this change cannot be resumed (`--resume`).
+  before this change cannot be resumed: `--resume` refuses them.
 
 - `examples/chat_gateway.py` (an OpenAI SDK adapter that sent no reasoning level) is
   replaced by `examples/providers.py`, which runs the whole write and read cycle

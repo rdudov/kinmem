@@ -361,6 +361,20 @@ def _int(value):
     return None if value is None else int(bool(value))
 
 
+def refuse_incompatible_snapshots(run_dir: Path, users) -> None:
+    """Stop a --resume, before it touches the run, if a snapshot is in a format this host cannot restore."""
+    from bench.systems.ours import Ours
+    for u in users:
+        root = run_dir / "snapshots" / u.user / "ours"
+        for src in sorted(root.iterdir()) if root.is_dir() else ():
+            why = Ours.snapshot_incompatible(src)
+            if why:
+                raise SystemExit(
+                    f"--resume: snapshot {src} was taken by an older benchmark host and cannot be restored "
+                    f"({why}). Nothing in the run was changed. Start the run again without --resume, "
+                    f"with a new --run-id or an empty --results-dir.")
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", default=os.environ.get("BENCH_CONFIG", "stub"),
@@ -409,6 +423,8 @@ async def main_async(args) -> int:
             print("   ", p)
     if args.validate_only or invalid:
         return 2 if invalid else 0
+    if args.resume and "ours" in systems:
+        refuse_incompatible_snapshots(Path(args.results_dir) / args.run_id, users)
     runner = Runner(args, cfg)
     runner.write_meta(systems, users)
     runner.db.executemany("INSERT OR IGNORE INTO expected VALUES (?,?,?)",

@@ -377,3 +377,45 @@ def test_a_cache_hit_sends_nothing_and_spends_nothing(tmp_path):
     assert client.real_calls["answer"] == 1
     client.usage.close()
     assert restored_calls(tmp_path) == 1, "a cache hit is not a request"
+
+
+def _old_snapshot(src):
+    """A checkpoint snapshot as the host before kinmem_messages wrote it: whole memory, old tables."""
+    src.mkdir(parents=True)
+    db = sqlite3.connect(src / "host.sqlite")
+    db.executescript("CREATE TABLE messages(id INTEGER PRIMARY KEY, role TEXT, content TEXT);"
+                     "CREATE TABLE summaries(id INTEGER PRIMARY KEY, content TEXT);"
+                     "CREATE TABLE batches(id INTEGER PRIMARY KEY, token TEXT);")
+    db.close()
+    (src / "queue_state.json").write_text('{"profile": true, "pending": 0, "incomplete": false}')
+
+
+def test_resume_refuses_an_old_format_snapshot_before_touching_the_run(tmp_path):
+    from bench.run import main
+    results = tmp_path / "results"
+    src = results / "t" / "snapshots" / "main" / "ours" / "C1"
+    _old_snapshot(src)
+    before = (src / "host.sqlite").read_bytes()
+    with pytest.raises(SystemExit) as stop:
+        main(["--config", "stub", "--systems", "ours", "--resume", "--run-id", "t",
+              "--results-dir", str(results), "--cache", str(tmp_path / "cache.sqlite")])
+    message = str(stop.value.code)
+    assert "kinmem_messages (missing)" in message and "without --resume" in message
+    assert not (results / "t" / "results.sqlite").exists()
+    assert not (tmp_path / "cache.sqlite").exists()
+    assert (src / "host.sqlite").read_bytes() == before
+
+
+def test_a_fresh_snapshot_passes_the_format_check(tmp_path):
+    from bench.host import ChatLog
+    from bench.run import refuse_incompatible_snapshots
+    from bench.systems.ours import Ours
+    run_dir = tmp_path / "results" / "t"
+    src = run_dir / "snapshots" / "main" / "ours" / "C1"
+    src.mkdir(parents=True)
+    live = ChatLog(tmp_path / "work.sqlite")
+    live.add("user", "I moved to Leeds.", datetime(2026, 1, 1, tzinfo=timezone.utc))
+    live.snapshot(src / "host.sqlite")
+    (src / "queue_state.json").write_text('{"profile": true, "pending": 0, "incomplete": false}')
+    refuse_incompatible_snapshots(run_dir, [USER])   # no SystemExit
+    assert Ours.snapshot_incompatible(src) is None and Ours.snapshot_usable(src) is None

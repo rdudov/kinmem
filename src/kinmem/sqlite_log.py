@@ -23,11 +23,11 @@ import hashlib
 import json
 import sqlite3
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Callable, Optional
 from uuid import uuid4
 
+from ._sqlite import transaction
 from .text import FILE_START
 
 SCHEMA = """
@@ -69,8 +69,9 @@ class SQLiteConversationLog:
     """`kinmem.SearchableLog` for one assistant in a host-owned sqlite3 connection.
 
     Every write is atomic in every accepted connection mode: its own transaction, committed or
-    rolled back as a whole, or a savepoint inside the transaction the caller holds, which then
-    commits with the caller's. `finish_query_memory_batch` runs the profile write inside it.
+    rolled back as a whole (a failed COMMIT included), or a savepoint inside the transaction the
+    caller holds, which then commits with the caller's. `finish_query_memory_batch` runs the
+    profile write inside it.
     A deferred batch becomes ready `retry_seconds` after `clock()` (seconds since the epoch).
     """
 
@@ -83,32 +84,10 @@ class SQLiteConversationLog:
         self.assistant_id = str(assistant_id)
         self.retry_seconds = retry_seconds
         self.clock = clock
-        with self._transaction():
+        with transaction(self.db):
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     self.db.execute(statement)
-
-    @contextmanager
-    def _transaction(self, begin: str = "BEGIN"):
-        # Explicit, because `with connection` neither begins with isolation_level=None nor
-        # commits with autocommit=True.
-        if self.db.in_transaction:
-            self.db.execute("SAVEPOINT kinmem_log")
-            try:
-                yield
-            except BaseException:
-                self.db.execute("ROLLBACK TO kinmem_log")
-                self.db.execute("RELEASE kinmem_log")
-                raise
-            self.db.execute("RELEASE kinmem_log")
-            return
-        self.db.execute(begin)
-        try:
-            yield
-        except BaseException:
-            self.db.execute("ROLLBACK")
-            raise
-        self.db.execute("COMMIT")
 
     def _rows(self, sql: str, *args) -> list[dict]:
         cursor = self.db.execute(sql, args)
@@ -122,7 +101,7 @@ class SQLiteConversationLog:
                memory_context_only: bool = False, reply_to: Optional[int] = None) -> dict:
         """Store one committed message and return its history entry, bound to the row by `_memory_source`."""
         timestamp = timestamp or datetime.now(timezone.utc).isoformat()
-        with self._transaction():
+        with transaction(self.db):
             row_id = self.db.execute(
                 "INSERT INTO kinmem_messages(assistant_id, user_id, timestamp, role, content, memory_context_only, "
                 "reply_to) VALUES (?,?,?,?,?,?,?)",
@@ -157,7 +136,7 @@ class SQLiteConversationLog:
 
     def save_l1_batch(self, user_id, content, new_messages, latest, extend, *, update_memory, previous_originals):
         key = self._key(user_id)
-        with self._transaction():
+        with transaction(self.db):
             count = len(new_messages) + len(previous_originals)
             if extend:
                 summary_id = latest["id"]
@@ -204,13 +183,13 @@ class SQLiteConversationLog:
         return None
 
     def defer_query_memory_batch(self, user_id, token, *, count_failure=True):
-        with self._transaction():
+        with transaction(self.db):
             self.db.execute("UPDATE kinmem_batches SET retry_at=?, failures=failures+? "
                             "WHERE assistant_id=? AND user_id=? AND token=?",
                             (self.clock() + self.retry_seconds, int(count_failure), *self._key(user_id), token))
 
     def finish_query_memory_batch(self, user_id, batch, rows, publish):
-        with self._transaction("BEGIN IMMEDIATE"):
+        with transaction(self.db, "BEGIN IMMEDIATE"):
             head = self._head(user_id)
             if not head or head["token"] != batch["token"] or self._batch_rows(head) != rows:
                 return False
@@ -235,6 +214,6 @@ class SQLiteConversationLog:
                           *self._key(user_id), FILE_START, limit)
 
     def save_message_keywords(self, user_id, message_id, keywords):
-        with self._transaction():
+        with transaction(self.db):
             self.db.execute("UPDATE kinmem_messages SET keywords=? WHERE assistant_id=? AND user_id=? AND id=?",
                             (keywords, *self._key(user_id), message_id))

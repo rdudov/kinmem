@@ -27,6 +27,7 @@ from pathlib import Path
 
 from kinmem import (READER, SERVICE, STRONG, WRITER, ModelCall, ModelReply, SQLiteConversationLog,
                     SQLiteProfileStore, WindowSettings)
+from kinmem._sqlite import transaction
 from kinmem.search import history_search_terms, rank_hits
 
 from bench import clock
@@ -88,6 +89,25 @@ class ChatLog(SQLiteConversationLog):
     def rows(self, sql: str, *args) -> list[dict]:
         return self._rows(sql, *args)
 
+    @classmethod
+    def schema_mismatch(cls, path: str | Path) -> str | None:
+        """None if the database at `path` has every table and column this log writes, else what differs.
+
+        Opened read-only, so a check changes nothing.
+        """
+        def columns(db):
+            tables = [name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            return {t: [c[1] for c in db.execute(f"PRAGMA table_info({t})")] for t in tables}
+
+        expected = columns(cls(":memory:").db)
+        found = sqlite3.connect(f"file:{Path(path).resolve()}?mode=ro", uri=True)
+        try:
+            actual = columns(found)
+        finally:
+            found.close()
+        differ = [f"{t}{'' if t in actual else ' (missing)'}" for t, cols in expected.items() if actual.get(t) != cols]
+        return f"tables differ from the current log: {', '.join(differ)}" if differ else None
+
     def add(self, role: str, content: str, ts: datetime) -> dict:
         """Store one replayed message; its history entry is bound to the row."""
         return self.append(USER_ID, role, content, timestamp=ts.isoformat())
@@ -97,7 +117,7 @@ class ChatLog(SQLiteConversationLog):
 
     def release_deferred(self) -> int:
         """Make deferred batches due now: a checkpoint drains the queue at a fixed replay time."""
-        with self._transaction():
+        with transaction(self.db):
             return self.db.execute("UPDATE kinmem_batches SET retry_at=0 WHERE user_id=? AND retry_at>0",
                                    (USER_ID,)).rowcount
 

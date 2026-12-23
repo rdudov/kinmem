@@ -30,7 +30,7 @@ from kinmem import MemorySettings, ProfileBootstrap, QueryMemoryStores
 
 from bench import clock
 from bench.dataset import parse_ts
-from bench.host import USER_ID
+from bench.host import USER_ID, ChatLog
 from bench.systems.compressed import Compressed
 
 log = logging.getLogger("bench.ours")
@@ -158,6 +158,12 @@ class Ours(Compressed):
         if state.get("incomplete"):
             return f"memory incomplete at snapshot time: {json.dumps(state)}"
         return None
+
+    @classmethod
+    def snapshot_incompatible(cls, src) -> str | None:
+        """None if this snapshot's database has the format the current host restores, else why not."""
+        path = Path(src) / "host.sqlite"
+        return ChatLog.schema_mismatch(path) if path.exists() else None
 
     def restore(self, src) -> dict:
         """Put a checkpoint snapshot back instead of replaying the messages before it."""

@@ -262,7 +262,9 @@ its own: tables `kinmem_messages`, `kinmem_summaries`, `kinmem_batches`, created
 `append` stores a committed message and returns its [history item](#history-items). Every
 write is atomic with the default transaction control, `isolation_level=None` or
 `autocommit=True`: it commits or rolls back as a whole on its own, or joins the transaction
-already open on the connection; `autocommit=False` is refused (`ValueError`). Search compares casefolded text in Python over the user's messages,
+already open on the connection; `autocommit=False` is refused (`ValueError`). A write that fails
+on its own, including at `COMMIT` (`database is locked`), is rolled back and raises, and the
+connection holds no transaction afterwards. Search compares casefolded text in Python over the user's messages,
 as the benchmark host did: exact for every script, linear in the history. An application with
 its own chat table implements the protocol there instead of copying messages here.
 
@@ -277,7 +279,7 @@ The reference [`ProfileStore`](#profilestore) on the standard library's `sqlite3
 three tables if missing ([schema](STORAGE.md#what-kinmem-stores)). Requires SQLite 3.26 or
 later (`RuntimeError` otherwise) and refuses a connection opened with `autocommit=False`
 (`ValueError`). A write joins the transaction already open on the connection; without one it
-commits on its own.
+commits on its own, under the same rule as `SQLiteConversationLog`.
 
 `create_profile` only stores the JSON it is given: it calls no model and reads no history.
 For a user with a conversation already in the log use [`ProfileBootstrap`](#profilebootstrap),

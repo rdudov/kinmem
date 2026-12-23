@@ -24,8 +24,8 @@ from __future__ import annotations
 import json
 import secrets
 import sqlite3
-from contextlib import contextmanager
 
+from ._sqlite import transaction
 from .contracts import ProfileConflict
 
 MIN_SQLITE_VERSION = (3, 26, 0)
@@ -62,7 +62,7 @@ class SQLiteProfileStore:
     """Profiles of one assistant in a host-owned sqlite3 connection.
 
     A write joins the transaction already open on the connection and commits on its own
-    without one. Connections with ``autocommit=False`` (Python 3.12+) are refused.
+    without one, rolling back whole on any error, a failed COMMIT included. Connections with ``autocommit=False`` (Python 3.12+) are refused.
     """
 
     def __init__(self, connection: sqlite3.Connection, assistant_id: str) -> None:
@@ -74,22 +74,10 @@ class SQLiteProfileStore:
             raise ValueError("Use the default transaction control or autocommit=True")
         self.db = connection
         self.assistant_id = str(assistant_id)
-        with self._write():
+        with transaction(self.db):
             for statement in SCHEMA.split(";"):
                 if statement.strip():
                     self.db.execute(statement)
-
-    @contextmanager
-    def _write(self):
-        # A savepoint nests inside an open transaction and is a transaction of its own otherwise.
-        self.db.execute("SAVEPOINT kinmem_write")
-        try:
-            yield
-        except BaseException:
-            self.db.execute("ROLLBACK TO kinmem_write")
-            self.db.execute("RELEASE kinmem_write")
-            raise
-        self.db.execute("RELEASE kinmem_write")
 
     def create_profile(self, user_id: str, profile: dict) -> None:
         """Store `profile` as the user's first profile. An existing profile is never replaced (sqlite3.IntegrityError).
@@ -98,7 +86,7 @@ class SQLiteProfileStore:
         has a conversation, `kinmem.ProfileBootstrap` builds the first profile from the whole
         log (and calls this); see its docstring for the number of model calls and the time.
         """
-        with self._write():
+        with transaction(self.db):
             self.db.execute("INSERT INTO kinmem_profiles(assistant_id, user_id, version, profile) VALUES (?,?,?,?)",
                             (self.assistant_id, str(user_id), secrets.randbits(62), _dump(profile)))
 
@@ -109,7 +97,7 @@ class SQLiteProfileStore:
 
     def save_profile(self, user_id, profile, version, *, topics=None, compacted=None) -> None:
         key = (self.assistant_id, str(user_id))
-        with self._write():
+        with transaction(self.db):
             changed = self.db.execute(
                 "UPDATE kinmem_profiles SET profile=?, version=version+1 "
                 "WHERE assistant_id=? AND user_id=? AND version=?", (_dump(profile), *key, version))

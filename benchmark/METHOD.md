@@ -241,7 +241,9 @@ python -m bench.report --results-dir ../.bench --run-id en
 
 Start from empty storage and never `--resume` an initial run. `--resume` exists for a run that
 was interrupted: it restores the checkpoint snapshots already taken instead of paying for the
-writer again, and refuses a snapshot whose memory was mid-write.
+writer again, and refuses a snapshot whose memory was mid-write. A snapshot taken by an older
+host whose tables differ from the current one stops `--resume` before anything in the run
+changes; start such a run again without `--resume`.
 
 A resumed run redoes the cells the interruption left open, so the calls of the discarded attempt
 leave the comparison — but not the record. Their `usage` rows are marked `superseded=1` instead of

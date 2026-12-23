@@ -111,3 +111,82 @@ def counts_of(db):
 def test_a_connection_that_always_holds_a_transaction_is_refused():
     with pytest.raises(ValueError):
         SQLiteConversationLog(sqlite3.connect(":memory:", autocommit=False), "demo")
+
+
+# -- a failed COMMIT -----------------------------------------------------------------------------
+# A second connection holding a read transaction makes the writer's COMMIT fail with
+# `database is locked` (rollback journal, zero busy timeout). Each write path must leave the
+# connection outside a transaction with nothing of the failed write kept, and the next ordinary
+# write must commit and survive reopening.
+
+def _ready(tmp_path, mode):
+    path = tmp_path / "chat.db"
+    db = sqlite3.connect(path, timeout=0, **mode)
+    log, store = SQLiteConversationLog(db, "demo"), SQLiteProfileStore(db, "demo")
+    store.create_profile("u", {"records": [], "step": "old"})
+    summarize(log, 0)
+    return path, db, log, store
+
+
+def _finish(log, store):
+    batch, rows = log.next_query_memory_batch("u")
+    _, version = store.load_profile("u")
+    log.finish_query_memory_batch("u", batch, rows,
+                                  lambda: store.save_profile("u", {"records": [], "step": "new"}, version))
+
+
+WRITES = {
+    "append": lambda log, store: log.append("u", "user", "Write whose commit fails"),
+    "save_l1_batch": lambda log, store: summarize(log, 1),
+    "save_message_keywords": lambda log, store: log.save_message_keywords("u", 1, "failed keywords"),
+    "defer_query_memory_batch": lambda log, store: log.defer_query_memory_batch(
+        "u", log.next_query_memory_batch("u")[0]["token"]),
+    "finish_query_memory_batch": _finish,
+    "save_profile": lambda log, store: store.save_profile("u", {"records": [], "step": "new"},
+                                                          store.load_profile("u")[1]),
+    "create_profile": lambda log, store: store.create_profile("v", {"records": []}),
+}
+
+
+def dump(db):
+    return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+            for table in ("kinmem_messages", "kinmem_summaries", "kinmem_batches", "kinmem_profiles")}
+
+
+@modes
+@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
+def test_a_failed_commit_rolls_back_and_the_next_write_survives_reopening(tmp_path, mode, write):
+    path, db, log, store = _ready(tmp_path, mode)
+    before = dump(db)
+    reader = sqlite3.connect(path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM kinmem_messages").fetchone()   # holds a shared lock
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        write(log, store)
+    assert not db.in_transaction
+    reader.execute("ROLLBACK")
+    reader.close()
+
+    after = log.append("u", "user", "Normal write after the reader released")
+    assert not db.in_transaction
+    db.close()   # no commit here: what kinmem did not commit is lost
+
+    reopened = sqlite3.connect(path)
+    kept = dump(reopened)
+    assert kept["kinmem_messages"][-1][0] == after["id"]
+    assert {**kept, "kinmem_messages": kept["kinmem_messages"][:-1]} == before
+
+
+@modes
+def test_a_failed_write_inside_the_callers_transaction_leaves_it_open(mode):
+    db = sqlite3.connect(":memory:", **mode)
+    log, store = SQLiteConversationLog(db, "demo"), SQLiteProfileStore(db, "demo")
+    db.execute("BEGIN")
+    log.append("u", "user", "Kept if the caller commits")
+    store.create_profile("u", {"records": []})
+    with pytest.raises(sqlite3.IntegrityError):
+        store.create_profile("u", {"records": ["replaced"]})
+    assert db.in_transaction
+    db.execute("COMMIT")
+    assert counts_of(db) == 1
+    assert store.load_profile("u")[0] == {"records": []}
