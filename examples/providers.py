@@ -65,12 +65,12 @@ async def main():
         # The default window keeps 8 to 15 exchanges verbatim.
         compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores,
                                        window=WindowSettings(min_pairs=4, max_pairs=6))
-        history = [first, log.append(uid, "assistant", "Nice to meet you, Sam!", timestamp="2026-05-01")]
+        stored = [first, log.append(uid, "assistant", "Nice to meet you, Sam!", timestamp="2026-05-01")]
         for day, text in enumerate(TURNS, start=2):
-            history.append(log.append(uid, "user", text, timestamp=f"2026-05-{day:02}"))
-            history.append(log.append(uid, "assistant", "Thanks for telling me.", timestamp=f"2026-05-{day:02}"))
+            stored.append(log.append(uid, "user", text, timestamp=f"2026-05-{day:02}"))
+            stored.append(log.append(uid, "assistant", "Thanks for telling me.", timestamp=f"2026-05-{day:02}"))
         print("Write: summarize the oldest turns, queue them, update the profile")
-        await compressor.compress_context_background(uid, history[-2:])   # the last turn
+        await compressor.compress_context_background(uid, stored[-2:])   # the last turn
         summary = log.get_latest_l1_aggregate(uid)
         records = profiles.load_profile(uid)[0]["records"]
         print("Summary:", summary and summary["content"])
@@ -79,7 +79,7 @@ async def main():
             raise SystemExit("The write path did not add a profile record; see the calls above")
         db.close()
 
-        cat_turns = {turn["id"] for turn in history if "Pixel" in turn["content"]}
+        cat_turns = {turn["id"] for turn in stored if "Pixel" in turn["content"]}
         question = "What is my cat called?"
         print("Read after reopening the database, from the profile only")
         db = sqlite3.connect(database)

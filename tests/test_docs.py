@@ -224,3 +224,21 @@ def test_relative_links_resolve():
             elif anchor and resolved.suffix == ".md" and anchor not in anchors(resolved):
                 broken.append(f"{source.relative_to(ROOT)}: {target} (no such heading)")
     assert not broken, "\n".join(broken)
+
+
+# The read and write calls take one stored message or turn; the conversation comes from the log.
+CALL_ARGS = {"assemble": 2, "window": 2, "index_message": 2, "compress_context_background": 2}
+
+
+def test_documented_calls_pass_no_conversation():
+    sources = [(name, code) for name in ("README.md", "docs/INTEGRATION.md") for code in fragments(name)]
+    sources += [(str(p.relative_to(ROOT)), p.read_text(encoding="utf-8")) for p in sorted((ROOT / "examples").glob("*.py"))]
+    seen, wrong = set(), []
+    for name, code in sources:
+        for node in ast.walk(ast.parse(code)):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in CALL_ARGS:
+                seen.add(node.func.attr)
+                if len(node.args) != CALL_ARGS[node.func.attr] or node.keywords:
+                    wrong.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
+    assert not wrong, "\n".join(wrong)
+    assert {"assemble", "compress_context_background"} <= seen

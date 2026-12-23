@@ -173,17 +173,13 @@ raises.
 | the same turn passed twice | Rows already summarized are skipped; the second call usually does nothing. |
 | a reply stored after the next question | Set its `reply_to` to its question: it is summarized right after that question's exchange (otherwise in log order). |
 
-Passing more of the conversation than the turn (the whole window, as earlier versions asked)
-still works.
-
 Each call processes at most one queued batch. If batches can pile up (many short turns, a
 provider outage), also run `stores.for_user(user_id).update_from_compression(user_id, log)`
 from a periodic job until `next_query_memory_batch` returns None.
 
-If your context window can outrun background compression, call
-`await compressor.prepare_context(user_id, context_source, message)` before replying; it
-summarizes any gap first and returns your own [`ContextSource`](REFERENCE.md#contextsource)
-window.
+If the recent window can outrun background compression, nothing is lost: before each reply,
+`ContextAssembler.assemble` (step 7) first summarizes the unsummarized messages the window would
+leave out.
 
 ## 7. Build the reply context
 

@@ -60,18 +60,18 @@ async def main():
         uid = "u1"
         first = log.append(uid, "user", "I'm Mel.", timestamp="2026-04-01")
         create_profile(profiles, uid, first)
-        history = [first]
+        stored = [first]
         for n in range(1, 21):
             day = f"2026-04-{n:02}"
             if n == 2:
-                history.append(log.append(uid, "user", "My play opens on June 2.", timestamp=day))
+                stored.append(log.append(uid, "user", "My play opens on June 2.", timestamp=day))
             elif n > 2:
-                history.append(log.append(uid, "user", f"Rehearsal {n} finished.", timestamp=day))
-            history.append(log.append(uid, "assistant", "Thanks for the update!", timestamp=day))
+                stored.append(log.append(uid, "user", f"Rehearsal {n} finished.", timestamp=day))
+            stored.append(log.append(uid, "assistant", "Thanks for the update!", timestamp=day))
         # After a turn, pass that turn (already in the log); the older turns are read from the log.
         # Here one call after the last turn summarizes the eligible prefix; a chat service
         # schedules this after every completed turn.
-        await compressor.compress_context_background(uid, history[-2:])
+        await compressor.compress_context_background(uid, stored[-2:])
         print("Summary:", log.get_latest_l1_aggregate(uid)["content"])
         assert len(profiles.load_profile(uid)[0]["records"]) == 2
         assert log.next_query_memory_batch(uid) is None
@@ -82,16 +82,16 @@ async def main():
         question = log.append(uid, "user", "When is opening night?", timestamp="2026-04-21")
         reply = await assembler.assemble(uid, question)
         print(reply.text)
-        assert [hit["id"] for hit in reply.hits][0] == history[2]["id"]
-        assert f"(db:{history[2]['id']})" in reply.text and "tomorrow" not in reply.text
-        assert "(compressed context)" in reply.text and reply.recent[-1]["id"] == history[-1]["id"]
+        assert [hit["id"] for hit in reply.hits][0] == stored[2]["id"]
+        assert f"(db:{stored[2]['id']})" in reply.text and "tomorrow" not in reply.text
+        assert "(compressed context)" in reply.text and reply.recent[-1]["id"] == stored[-1]["id"]
         db.close()
 
         # Reopen the database and read only the profile: the saved card alone supplies the date.
         db, log, profiles, stores, compressor, assembler = open_memory(database, FixtureGateway())
         result = await stores.for_user(uid).synthesize("When is opening night?", uid)
         assert "June 2" in result.context and "tomorrow" not in result.context
-        assert any(span["kind"] == "curated" and span["source_ids"] == [history[2]["id"]]
+        assert any(span["kind"] == "curated" and span["source_ids"] == [stored[2]["id"]]
                    and "June 2" in result.context[span["start"]:span["end"]] for span in result.provenance)
         db.close()
 
