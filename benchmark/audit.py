@@ -61,11 +61,17 @@ check(not orphans,"orphan rows between results and judge2: "+json.dumps(sorted(o
 for cp in sorted({c for c in qids.values()}):
     state=json.loads((root/'snapshots/main/ours'/cp/'queue_state.json').read_text())
     check(not state.get("incomplete") and not state.get("drain_stops"),cp+" queue: "+json.dumps(state))
-models=[m for m, in db.execute('select distinct model from usage')]
+# A superseded usage row belongs to an attempt a resume discarded: the request was made and paid for,
+# but its work is not what this run compares. The audit reads the kept slice and reports the rest, so a
+# resume that lost the request history is visible here instead of passing as complete.
+kept="superseded=0" if any(r[1]=="superseded" for r in db.execute("pragma table_info(usage)")) else "1=1"
+models=[m for m, in db.execute(f'select distinct model from usage where {kept}')]
 offline=any('stub' in m for m in models)
 check(not offline or '--smoke' in flags,"stub models")
-check(db.execute("select count(*) from usage where system='ours' and purpose='memory_profile_update' and ok=1 and cached=0").fetchone()[0]>0,"missing writer")
-out={"offline":offline,"models":models,"questions":len(qids),"systems":{}}
+check(db.execute(f"select count(*) from usage where {kept} and system='ours' and purpose='memory_profile_update' and ok=1 and cached=0").fetchone()[0]>0,"missing writer")
+superseded,superseded_real=db.execute(f"select count(*),coalesce(sum(cached=0),0) from usage where not ({kept})").fetchone()
+out={"offline":offline,"models":models,"questions":len(qids),
+     "superseded_calls":{"rows":superseded,"to_provider":superseded_real},"systems":{}}
 score={}
 expected_replay=sorted({(c,) for c in qids.values()})
 for s in systems:
@@ -79,11 +85,11 @@ for s in systems:
     if offline:
         continue
     score[s]=[{r[0]:r[i] for r in rows} for i in [2,3]]
-    inp=dict(db.execute("select phase,sum(input_tokens) from usage where system=? and ok=1 group by phase",(s,)))
+    inp=dict(db.execute(f"select phase,sum(input_tokens) from usage where {kept} and system=? and ok=1 group by phase",(s,)))
     turns=sum(r[2] for r in replay[-1:]) or 1
     result.update(means=[statistics.mean(v.values()) for v in score[s]],answer_in=statistics.mean(r[4] for r in rows),
                   recall_in=inp.get("recall",0)/len(qids),write_in=(inp.get("ingest",0)+inp.get("checkpoint",0))/turns)
 if not offline:
     out["ours_against"]={s:[paired(a,b) for a,b in zip(score["ours"],score[s])] for s in systems if s!="ours"}
-    out["usage_errors"]=db.execute("select count(*) from usage where ok=0").fetchone()[0]
+    out["usage_errors"]=db.execute(f"select count(*) from usage where {kept} and ok=0").fetchone()[0]
 print(json.dumps(out,indent=2))

@@ -128,7 +128,8 @@ the end-to-end cost are different numbers and are reported separately: a system 
 on every user turn can need fewer tokens at answer time and more over the whole run. Cache hits
 are counted as logical calls and reported apart from the requests that actually left the machine;
 provider-side cache discounts are not visible here and are deducted nowhere. Latency is reported
-from uncached requests only, with its sample size.
+from uncached requests only, with its sample size. The rows a resumed run superseded are left out
+of these figures and kept in the database; see [Repeating a run](#repeating-a-run).
 
 Where a character-based estimate appears (the size of a memory block), it is labelled an
 estimate and never added to API usage.
@@ -223,6 +224,18 @@ python audit.py ../.bench/en <systems> > ../.bench/en/summary.json
 python -m bench.report --results-dir ../.bench --run-id en
 ```
 
+### Repeating a run
+
 Start from empty storage and never `--resume` an initial run. `--resume` exists for a run that
 was interrupted: it restores the checkpoint snapshots already taken instead of paying for the
 writer again, and refuses a snapshot whose memory was mid-write.
+
+A resumed run redoes the cells the interruption left open, so the calls of the discarded attempt
+leave the comparison — but not the record. Their `usage` rows are marked `superseded=1` instead of
+being deleted: the report and `audit.py` read the kept slice, while the actual spend of a finished
+run and the used share of each role's `max_calls` budget are counted from every row, superseded
+ones included. The report says how many such calls a run carries.
+
+A cached judge reply that yields no verdict on the rubric — text that does not parse, or a parsed
+score that is not a point on the scale — is asked again past the cache. Otherwise that one reply
+would be handed back on every rerun and the cell could never be recovered.

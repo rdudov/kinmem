@@ -10,6 +10,8 @@ from pathlib import Path
 
 import numpy as np
 
+from bench.llm import migrate_usage
+
 BENCH = Path(__file__).resolve().parent
 ROLES = ["cheap", "writer", "raw_compact", "compaction", "answer", "judge", "judge2"]
 # Reference palette (dataviz skill, light mode): series slots and the blue sequential ramp.
@@ -29,9 +31,12 @@ def table(header: list[str], rows: list[list]) -> str:
 
 
 def load(db: sqlite3.Connection):
+    migrate_usage(db)  # a run database written before `superseded` existed still reports
     db.row_factory = sqlite3.Row
     results = [dict(r) for r in db.execute("SELECT * FROM results")]
-    usage = [dict(r) for r in db.execute("SELECT * FROM usage")]
+    # the logical slice: calls whose work this run kept. A superseded row belongs to an attempt a
+    # resume discarded; it stays in the database for the spend history, not for the comparison.
+    usage = [dict(r) for r in db.execute("SELECT * FROM usage WHERE superseded=0")]
     replay = [dict(r) for r in db.execute("SELECT * FROM replay")]
     meta = {r["key"]: json.loads(r["value"]) for r in db.execute("SELECT * FROM meta")}
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -39,6 +44,9 @@ def load(db: sqlite3.Connection):
     meta["_judge2"] = {(r["user"], r["system"], r["qid"]): r["score"] for r in db.execute("SELECT * FROM judge2")} \
         if "judge2" in tables else {}
     meta["_failures"] = [dict(r) for r in db.execute("SELECT * FROM failures")] if "failures" in tables else []
+    # calls of attempts a resume discarded: outside the comparison, still part of what the run cost
+    meta["_superseded"] = db.execute("SELECT COUNT(*), COALESCE(SUM(cached=0), 0) FROM usage "
+                                     "WHERE superseded=1").fetchone()
     meta["_windows"] = {(r["user"], r["system"], r["qid"]): json.loads(r["window_ids"] or "[]")
                         for r in db.execute("SELECT user, system, qid, window_ids FROM blocks")} \
         if "blocks" in tables else {}
@@ -213,6 +221,12 @@ def build(run_dir: Path) -> str:
            table(["system", "write calls / user turn", "recall calls / query", "write tok / turn",
                   "recall tok / query", "answer tok / query", "memory tok mean / p95", "recall ms p50 / p95"],
                  cost_rows), ""]
+    retired, retired_real = meta.get("_superseded") or (0, 0)
+    if retired:
+        md += [f"{retired} further calls ({retired_real} of them to the provider) belong to attempts a "
+               "resume discarded. They are kept in `usage` as `superseded=1` and left out of the table "
+               "above; the actual spend of the run and the used share of each role's call budget are "
+               "counted from every row, these included.", ""]
     skipped = [r for r in results if r["note"]]
     if skipped:
         md += [f"{len(skipped)} rows are cost-only: {skipped[0]['note']}", ""]

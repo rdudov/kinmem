@@ -188,6 +188,21 @@ def _json(text: str) -> dict | None:
         return None
 
 
+def _verdict(protocol: str, text: str) -> dict:
+    """Score one judge reply; `score` is None when it carries no valid verdict on the scale."""
+    data = _json(text) or {}
+    if protocol == "rumba":
+        verdict = data.get("verdict")
+        score = (1.0 if verdict in (2, 3) else 0.0) if verdict in (0, 1, 2, 3) else None
+        return {"score": score, "abstained": None, "hallucination": None,
+                "rationale": f"verdict={verdict}: {data.get('reasoning', '')}", "raw": text}
+    score = data.get("score")
+    score = float(score) if score in (0, 0.5, 1) else None
+    return {"score": score, "abstained": _flag(data.get("abstained")) if score is not None else None,
+            "hallucination": _flag(data.get("hallucination")) if score is not None else None,
+            "rationale": str(data.get("rationale", ""))[:500], "raw": text}
+
+
 #: A reasoning judge spends this budget on reasoning before the JSON; 600 left Hydrogen empty on 18% of
 #: the v2 pilot rows and GLM empty on 30% at 2000 . Raise it rather than silencing reasoning:
 #: a verdict is cheap next to the answer it grades.
@@ -213,23 +228,15 @@ async def judge(client: LLMClient, protocol: str, q: Question, answer: str, evid
 
     try:
         c = await ask(False)
-        data = _json(c.text)
-        if data is None and c.cached:
-            # an unparsable verdict in the cache would be handed back for ever, and the cell could
-            # never be recovered by a rerun: ask the model again, past the cache
-            log.warning("%s: cached verdict does not parse, asking again without the cache", q.id)
+        result = _verdict(protocol, c.text)
+        if result["score"] is None and c.cached:
+            # A cached reply that carries no valid verdict — unparsable, or parsed with a score off
+            # the scale (0.7) — would be handed back for ever and the cell could never be recovered
+            # by a rerun. What matters is the verdict this reply yields, not whether its JSON parsed:
+            # ask the model again, past the cache.
+            log.warning("%s: cached reply yields no valid verdict, asking again without the cache", q.id)
             c = await ask(True)
-            data = _json(c.text)
+            result = _verdict(protocol, c.text)
     except LLMError as exc:
         return {"score": None, "abstained": None, "hallucination": None, "rationale": f"judge error: {exc}", "raw": ""}
-    data = data or {}
-    if protocol == "rumba":
-        verdict = data.get("verdict")
-        score = (1.0 if verdict in (2, 3) else 0.0) if verdict in (0, 1, 2, 3) else None
-        return {"score": score, "abstained": None, "hallucination": None,
-                "rationale": f"verdict={verdict}: {data.get('reasoning', '')}", "raw": c.text}
-    score = data.get("score")
-    score = float(score) if score in (0, 0.5, 1) else None
-    return {"score": score, "abstained": _flag(data.get("abstained")) if score is not None else None,
-            "hallucination": _flag(data.get("hallucination")) if score is not None else None,
-            "rationale": str(data.get("rationale", ""))[:500], "raw": c.text}
+    return result

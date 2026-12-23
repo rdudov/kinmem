@@ -202,11 +202,35 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, text TEXT, model TEXT,
     input_tokens INT, output_tokens INT, latency_ms REAL, created REAL);
 """
+#: `superseded` marks a row whose work a later attempt replaced: the request still happened and was
+#: still paid for, so the row stays for the spend and budget history, but it is outside the logical
+#: slice the report and the audit compare (see `supersede_usage`).
 USAGE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, ts REAL, role TEXT, model TEXT,
     system TEXT, phase TEXT, user TEXT, qid TEXT, purpose TEXT, cached INT, ok INT,
-    input_tokens INT, output_tokens INT, latency_ms REAL, error TEXT);
+    input_tokens INT, output_tokens INT, latency_ms REAL, error TEXT,
+    superseded INT NOT NULL DEFAULT 0);
 """
+
+
+def migrate_usage(db: sqlite3.Connection) -> None:
+    """Add `superseded` to a usage table written before this column existed."""
+    db.executescript(USAGE_SCHEMA)
+    if not any(r[1] == "superseded" for r in db.execute("PRAGMA table_info(usage)")):
+        db.execute("ALTER TABLE usage ADD COLUMN superseded INT NOT NULL DEFAULT 0")
+    db.commit()
+
+
+def supersede_usage(db: sqlite3.Connection, where: str, params=()) -> int:
+    """Retire the usage rows `where` selects instead of deleting them.
+
+    A resumed or restarted replay discards the work of an interrupted attempt, but not the fact
+    that its requests were made: deleting the rows made the actual spend of a finished run
+    unrecoverable and let a new process restore the used share of a role's call budget as zero.
+    """
+    cur = db.execute(f"UPDATE usage SET superseded=1 WHERE superseded=0 AND ({where})", params)
+    db.commit()
+    return cur.rowcount
 
 
 class LLMClient:
@@ -230,7 +254,9 @@ class LLMClient:
         self.real_calls: dict[str, int] = {}
         if usage_db:
             self.usage = sqlite3.connect(str(usage_db), check_same_thread=False, timeout=60)
-            self.usage.executescript(USAGE_SCHEMA)
+            migrate_usage(self.usage)
+            # Every request that actually left the machine counts against the role's budget, including
+            # the ones a later attempt superseded: the provider charged for them either way.
             for role, n in self.usage.execute(
                     "SELECT role, COUNT(*) FROM usage WHERE cached=0 GROUP BY role"):
                 self.real_calls[role] = n

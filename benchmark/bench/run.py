@@ -26,7 +26,8 @@ from pathlib import Path
 from bench import judge as judging
 from bench.clock import NOW
 from bench.dataset import Message, Question, UserData, cutoffs, load_dataset, validate
-from bench.llm import COUNTER, LLMClient, LLMError, approx_tokens, load_config, tags
+from bench.llm import (COUNTER, LLMClient, LLMError, approx_tokens, load_config, supersede_usage,
+                      tags)
 from bench.systems import SYSTEM_IDS, Ctx, MemoryBlock, create
 
 BENCH = Path(__file__).resolve().parent
@@ -178,22 +179,29 @@ class Runner:
         # run builds the same memory as an uninterrupted one; questions are asked only where missing.
         checkpoints = sorted((c for c in {q.checkpoint for q in questions} if self.cutoffs[c] <= last),
                              key=lambda c: self.cutoffs[c])
-        # A replay normally starts from scratch: drop usage of an interrupted one (write path and
-        # unfinished questions), so cost tables count every call exactly once.
+        # A replay normally starts from scratch: the work of an interrupted one (write path and
+        # unfinished questions) is about to be redone, so its usage rows leave the logical slice
+        # and cost tables count every compared call exactly once. They are retired, not deleted:
+        # those requests were made and paid for, and the spend history and the call budget of a
+        # resumed run both rest on them.
         # With --resume the memory of already-snapshotted checkpoints is restored instead of rebuilt
         # (the writer runs as in production, uncached, so rebuilding it is neither free
-        # nor identical). Then only the discarded tail after the last restored snapshot is dropped.
+        # nor identical). Then only the discarded tail after the last restored snapshot is retired.
         resume = self.resume_plan(user, system_id) if self.args.resume else {}
         if resume:
             cut = max(path.stat().st_mtime for path in resume.values())
-            self.db.execute("DELETE FROM usage WHERE user=? AND system=? AND phase IN ('ingest','checkpoint')"
-                            " AND ts > ?", (user.user, system_id, cut))
+            retired = supersede_usage(self.db, "user=? AND system=? AND phase IN ('ingest','checkpoint')"
+                                      " AND ts > ?", (user.user, system_id, cut))
         else:
-            self.db.execute("DELETE FROM usage WHERE user=? AND system=? AND phase IN ('ingest','checkpoint')",
-                            (user.user, system_id))
-        self.db.executemany("DELETE FROM usage WHERE user=? AND system=? AND qid=?",
-                            [(user.user, system_id, q.id) for q in todo])
-        self.db.commit()
+            retired = supersede_usage(self.db, "user=? AND system=? AND phase IN ('ingest','checkpoint')",
+                                      (user.user, system_id))
+        if todo:
+            qids = ",".join("?" * len(todo))
+            retired += supersede_usage(self.db, f"user=? AND system=? AND qid IN ({qids})",
+                                       (user.user, system_id, *(q.id for q in todo)))
+        if retired:
+            log.info("%s/%s: %d usage rows of the discarded attempt kept as superseded",
+                     user.user, system_id, retired)
         workdir = self.dir / "work" / user.user / system_id
         shutil.rmtree(workdir, ignore_errors=True)
         workdir.mkdir(parents=True)
