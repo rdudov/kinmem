@@ -58,9 +58,9 @@ away. `fit_profile` then drops middle story events and the oldest non-core recor
 the profile is over the active-profile budget.
 
 Cost and time. `plan` counts the calls before any is made: `summary_calls` (step 1) and
-`discovery_calls` (step 2) exactly, `merge_calls` as 14 (one per section, exact when no section
-collects more than 60 facts; each further 60 facts in one section add a call) and one story
-call. Each unusable reply adds a retry. Summaries run one after another, discovery four at a
+`discovery_calls` (step 2) exactly, `merge_calls` as an estimate of 14 (one per section), and one
+story call. The run merges only the sections discovery found facts for, one call per 60 facts
+of a section, so a section with none costs no call and a long one costs several. Each unusable reply adds a retry. Summaries run one after another, discovery four at a
 time, so the time is about `(summary_calls + ceil(discovery_calls / 4) + merge_calls + 1)`
 model latencies (`BootstrapPlan.seconds`). Summaries dominate: one call per 20 messages of
 backlog, or per 20,000 characters when messages are long. Counted by `plan` for 2,000

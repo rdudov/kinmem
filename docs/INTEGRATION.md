@@ -177,9 +177,14 @@ Each call processes at most one queued batch. If batches can pile up (many short
 provider outage), also run `stores.for_user(user_id).update_from_compression(user_id, log)`
 from a periodic job until `next_query_memory_batch` returns None.
 
-If the recent window can outrun background compression, nothing is lost: before each reply,
-`ContextAssembler.assemble` (step 7) first summarizes the unsummarized messages the window would
-leave out.
+If the recent window outruns background compression, the reply path closes only a small gap.
+When the unsummarized messages the window would leave out are at most 15 exchanges
+(`WindowSettings.max_pairs`), `ContextAssembler.assemble` (step 7) summarizes them before the
+reply. A larger gap, or any gap while an initial load of that user runs, is not summarized
+there: that reply goes without it (event `("memory.l1", "backlog")` with `compressing=0`), and
+the gap is summarized later off the reply path: by `compress_context_background`, one piece
+per turn, or by the initial load ([step 3](#3-create-profiles)) for a history that predates
+Kinmem. The messages stay in your log.
 
 ## 7. Build the reply context
 
@@ -215,7 +220,9 @@ the turns shown before the new message. In that order the reply model gets:
 3. **The recent turns** (`.recent`): the newest messages no shown summary covers, 8–15
    exchanges, cut at 20,000 characters minus the new message but never below 8 exchanges, so
    very long messages can make them longer (`WindowSettings`). If the window
-   would lose unsummarized messages, `prepare_context` summarizes them first.
+   would leave out unsummarized messages, `prepare_context` summarizes them first when they are
+   at most `max_pairs` exchanges and no initial load of the user runs; otherwise the reply goes
+   without them (step 6).
 
 The search behind it: one fast-model call (`search_keywords`, `SERVICE`, ≤256 tokens) reads the
 message and the four logged messages before it and picks phrases; your `search_messages` returns the

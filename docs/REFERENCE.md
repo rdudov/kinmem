@@ -318,8 +318,11 @@ read whole (every summary's rows and the unsummarized ones, file blocks replaced
 its step (see [model calls](#model-calls-by-purpose)) is unusable, is asked again and is never kept.
 `plan` counts the calls without making any: `BootstrapPlan(backlog_messages, summary_calls,
 user_messages, user_chars, discovery_calls, merge_calls, story_calls, concurrency)`,
-`.model_calls`, `.seconds(per_call=10.0)`. `summary_calls` and `discovery_calls` are exact,
-`merge_calls` is 14 (one per section; another per 60 facts beyond that in one section).
+`.model_calls`, `.seconds(per_call=10.0)`. `summary_calls` and `discovery_calls` are exact
+for the history as it is now; `merge_calls` is an estimate of 14, one per profile section:
+the run makes none for a section the discovery found no facts for and one per 60 facts for
+each other section, so it can make fewer or more (see
+[Integration, step 3](INTEGRATION.md#3-create-profiles)).
 Rough size: 2,000 short messages need about 100 summary and 3 discovery calls, some
 20 minutes at 10 s a call. Every usable reply is kept in `progress` and `save_progress` is
 called after each: a later `run` with the saved `progress` sends no request again whose reply

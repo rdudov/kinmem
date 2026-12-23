@@ -248,6 +248,30 @@ async def test_ordinary_compression_is_unchanged(pairs):
     assert [len(s) for s in r.saved] == [expected]
 
 
+@pytest.mark.parametrize("gap, summarized", [(15, True), (16, False)])
+async def test_reply_path_summarizes_a_gap_only_up_to_max_pairs(gap, summarized):
+    """INTEGRATION step 6: a gap of at most `max_pairs` (15) exchanges before the window is
+    summarized before the reply; a larger one is left to background compression."""
+    r = Recorder()
+    conversation = []
+    for n in range(8 + gap):
+        conversation += [r.write("user", say(n), 2 * n), r.write("assistant", "ok " + say(n), 2 * n + 1)]
+
+    class Source:
+        def get_conversation_history(self, user_id, *, before_message=None):
+            return conversation
+
+        def context_window(self, user_id, current_message, history):
+            return history[-16:], ""
+
+    await r.compressor.prepare_context(USER, Source(), "next")
+    assert bool(r.saved) is summarized
+    if summarized:
+        assert [len(s) for s in r.saved] == [len(conversation) - 16]
+    else:
+        assert r.events[-1][0] == ("memory.l1", "backlog") and r.events[-1][1]["compressing"] == 0
+
+
 async def test_reply_path_does_not_summarize_a_backlog():
     r = Recorder()
     conversation = []
