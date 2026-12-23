@@ -34,22 +34,27 @@ from kinmem import ContextCompressor, QueryMemoryStores, SQLiteProfileStore
 stores = QueryMemoryStores(gateway, SQLiteProfileStore(connection, log.assistant_id))
 compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores)
 
-async def after_turn(user_id: str, committed_history: list[dict]) -> None:
+async def after_turn(user_id: str, turn: list[dict]) -> None:
     # Run off the reply path, e.g. asyncio.create_task(after_turn(...)). Never raises.
-    await compressor.compress_context_background(user_id, committed_history)
+    await compressor.compress_context_background(user_id, turn)
 ```
 
-- **You pass** the user ID and the committed conversation, oldest first. Each item has `role`,
-  `content` and `_memory_source` (`id` of the message in your log, `user_id`, `assistant_id`
-  and the SHA-256 of `content`).
+- **You pass** the user ID and this turn only: the user's message and the reply, as the
+  assistant saw them. Store both in your log first: each item then has `role`, `content` and
+  `_memory_source` (`id` of the message in your log, `user_id`, `assistant_id` and the SHA-256
+  of `content`), and only a row with an id can be marked summarized. Kinmem reads the older
+  unsummarized turns from your log; nothing is lost if you store the turn later.
 - **It does**: when the recent window (8–15 exchanges) overflows, it summarizes the oldest
   exchanges and stores the summary through your `log.save_l1_batch`, which also queues the
   message IDs. Then, on every call, `update_from_compression` takes the oldest queued batch,
   asks a model for profile edits, validates them and writes the profile in the same
   transaction that removes the batch.
-- **Memory starts** when your application creates a first profile for the user
-  (`SQLiteProfileStore.create_profile`, see [`quickstart.py`](examples/quickstart.py)). Kinmem
-  never creates one; until then turns are summarized but nothing is queued.
+- **Memory starts** when the user has a first profile. For a user with a history in your
+  log, `await ProfileBootstrap(compressor, profile_store).run(user_id)` builds it from the
+  whole history (its `plan` counts the model calls first; a long history takes minutes to
+  hours, see [Integration](docs/INTEGRATION.md#3-create-profiles)). For a new user, store one
+  yourself (`SQLiteProfileStore.create_profile`, see [`quickstart.py`](examples/quickstart.py)).
+  Until then turns are summarized but nothing is queued.
 - **You get** nothing back. The result is in your database: a new summary, an updated
   profile. A failed batch is retried; its third failure drops it, with a log line and an event.
 

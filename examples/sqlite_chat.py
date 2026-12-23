@@ -68,8 +68,10 @@ async def main():
             elif n > 2:
                 history.append(log.append(uid, "user", f"Rehearsal {n} finished.", timestamp=day))
             history.append(log.append(uid, "assistant", "Thanks for the update!", timestamp=day))
-        # Process one eligible prefix. In a chat service schedule this after every completed turn.
-        await compressor.compress_context_background(uid, history)
+        # After a turn, pass that turn (already in the log); the older turns are read from the log.
+        # Here one call after the last turn summarizes the eligible prefix; a chat service
+        # schedules this after every completed turn.
+        await compressor.compress_context_background(uid, history[-2:])
         print("Summary:", log.get_latest_l1_aggregate(uid)["content"])
         assert len(profiles.load_profile(uid)[0]["records"]) == 2
         assert log.next_query_memory_batch(uid) is None

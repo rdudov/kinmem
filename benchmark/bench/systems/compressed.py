@@ -4,8 +4,9 @@ Base of `plain_search`, `plain_fts`, `emb_rag`, `emb_facts` and `ours`:
 
 * every message is written to the host log (`bench.host.ChatLog`) and to the live window;
 * after every assistant message kinmem's `ContextCompressor.compress_context_background`
-  turns the oldest turns that left the window into a dated L1 summary (the `writer` role),
-  where a chat service would schedule it after each completed turn;
+  gets that turn (the messages since the previous call) and turns the oldest turns that left
+  the window into a dated L1 summary (the `writer` role), where a chat service would schedule
+  it after each completed turn;
 * at answer time `ContextAssembler.window` returns what goes into the prompt: the five
   newest summaries and the recent messages they do not cover (the window `ours` gets from
   `ContextAssembler.assemble`).
@@ -40,6 +41,7 @@ class Compressed(System):
             settings=ContextSettings(index_keywords=bool(ctx.cfg.get("store_turn_keywords", True))))
         self.row_to_msg: dict[int, str] = {}
         self.parts: dict = {}
+        self.turn: list[dict] = []
 
     def memory_stores(self):
         """kinmem.QueryMemoryStores for the compressor; None keeps the conversation without a profile."""
@@ -48,6 +50,7 @@ class Compressed(System):
     async def ingest(self, message):
         before = self.conversation.get_conversation_history()
         entry = self.conversation.add(self.log.add(message.role, message.text, message.ts))
+        self.turn.append(entry)
         row = entry["id"]
         if self.store_turn_keywords:
             # kinmem's keyword index of a user turn (one SERVICE call; off with store_turn_keywords=false).
@@ -57,7 +60,8 @@ class Compressed(System):
         await self.after_insert(message, row)
         if message.role == "assistant":
             # Background in a chat service; awaited here so the replay is deterministic in order.
-            await self.compressor.compress_context_background(USER_ID, self.conversation.get_conversation_history())
+            turn, self.turn = self.turn, []
+            await self.compressor.compress_context_background(USER_ID, turn)
 
     async def after_insert(self, message, row: int) -> None:
         pass

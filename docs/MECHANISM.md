@@ -34,7 +34,7 @@ sequenceDiagram
     participant GW as Your ModelGateway
     participant PS as ProfileStore
 
-    App->>CC: compress_context_background(user, history)
+    App->>CC: compress_context_background(user, turn)
     CC->>Log: get_messages_without_aggregate
     Note over CC: keep 8–15 recent exchanges verbatim,<br/>pick the overflowing prefix
     CC->>GW: context_compression_l1 · WRITER
@@ -188,7 +188,7 @@ step fails, the block keeps the profile part and `fallback_reason` says what was
 | Limit | Value | Where |
 | --- | --- | --- |
 | Recent window | 8–15 exchanges, soft 20,000 characters; the minimum wins | `WindowSettings` |
-| Extend the previous summary | while it and the new rows have at most 20 messages; otherwise a new summary holds every row of the pass (no upper bound: a long backlog becomes one summary) | `ContextCompressor.L1_MESSAGES_THRESHOLD` |
+| Extend the previous summary | while it and the new rows have at most 20 messages; otherwise a new summary holds every row of the pass. A backlog of more than `max_pairs` exchanges is summarized one turn-sized piece per call (event `backlog`), or by `ProfileBootstrap` in pieces of up to 20 messages / 20,000 characters | `ContextCompressor.L1_MESSAGES_THRESHOLD`, `backlog_chunk` |
 | Active profile, write budget | 180,000 UTF-8 bytes | `MAX_ACTIVE_STORE_BYTES` |
 | Active profile, load ceiling | 230,000 bytes | `MAX_ACTIVE_LOAD_BYTES` |
 | Archive moves start / aim for | 80% / 70% of the budget | `PROFILE_EVICTION_TRIGGER`, `HISTORY_COMPACTION_TARGET` |

@@ -63,8 +63,9 @@ them is a difference in memory, not in plumbing.
 the call an application makes before a reply, and
 [`tests/test_ours_context.py`](tests/test_ours_context.py) checks on the stub that it is byte
 for byte what this harness assembled itself before that recipe moved into the library. Its profile is created once, at `ours_seed_at`, from the
-user's messages so far ([`bench/systems/seed.py`](bench/systems/seed.py)), because kinmem never
-creates a profile by itself — a host enables memory for a user. From then on every rolling
+user's messages so far by kinmem's initial load (`kinmem.ProfileBootstrap`, the call a host
+makes when it enables memory for a user with a history); the replay has summarized every turn
+by then, so the load makes no summary calls, only the cheap seeding calls. From then on every rolling
 summary queues a writer batch, and the writer updates the profile as it would in production:
 uncached, one sample per attempt, three failures and the batch is dropped.
 
@@ -205,7 +206,9 @@ it now stands. The differences:
   The replay indexes through `index_message` because probes are asked as text and never written
   to the log; an application that passes the stored message to `assemble` gets the same index
   from the reply's own `search_keywords` call.
-  The profile seeding is still this harness's code.
+  The profile seeding moved into the library as well (`kinmem.ProfileBootstrap`, same prompts
+  and steps): on the stub the profile, summaries and marks are identical at every checkpoint.
+  The replay passes kinmem only each finished turn after the reply, as an application does.
 * `emb_facts` no longer loads a historical checkout of the application and ChromaDB; it carries
   the same prompts and the same add/skip/update/replace logic over an exact cosine search.
 * Four defects found during the published run are fixed: the first judge is checked before the

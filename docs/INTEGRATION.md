@@ -48,9 +48,36 @@ service (the example uses 300 seconds).
 
 ## 3. Create profiles
 
-Kinmem never creates a profile by itself. Your application
-enables memory for a user by storing a first profile, for example from a short introduction the
-user confirmed (see `create_profile` in [`quickstart.py`](../examples/quickstart.py)):
+Memory starts for a user when your application gives them a first profile. Kinmem does not
+do it on its own.
+
+**A user with a history already in your log**: run the initial load once, after the steps
+above (it needs the log, the store and a gateway; see step 5 for `compressor`):
+
+```python
+# Fragment
+from kinmem import ProfileBootstrap
+
+bootstrap = ProfileBootstrap(compressor, store, progress=saved_or_none, save_progress=save)
+plan = bootstrap.plan(user_id)                 # counts the model calls, calls no model
+print(plan.model_calls, plan.seconds(per_call=10.0) / 60, "minutes")
+profile = await bootstrap.run(user_id)         # stores the profile; None if nothing was found
+```
+
+It summarizes the unsummarized history (one `WRITER` call per 20 messages, or per 20,000
+characters of long messages) and builds the profile from the user's own messages with cheap
+`SERVICE` calls (one per 40,000 characters, then up to 15). **It takes time**: about 100
+summary calls and 20 minutes at 10 s a call for 2,000 short messages, hours for very long
+histories. While it runs, background compression of that user waits and replies do not
+summarize on their path. A failed run continues where it stopped: summaries stay stored, and
+pass the `progress` your `save_progress` last saved so no received reply is requested again.
+Without the initial load, a long history is summarized one turn-sized piece per call (event
+`("memory.l1", "backlog")`) and learned only from the turns after the profile is created.
+
+**A new user**, or one who should start empty: store a first profile yourself, for example
+from a short introduction the user confirmed (see `create_profile` in
+[`quickstart.py`](../examples/quickstart.py)). `create_profile` only stores this JSON; it does
+not read the history:
 
 ```python
 # Fragment: `store` is a SQLiteProfileStore, `message` a row of your log.
@@ -94,10 +121,26 @@ compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=sto
 
 ## 6. Write after each turn
 
-After the user's message and the reply are committed to your log, call
-`compressor.compress_context_background(user_id, history)` in a background task. `history` is
-the conversation as the assistant saw it, oldest first, each item with a
-[`_memory_source`](REFERENCE.md#history-items). The call never raises.
+After each turn call `compressor.compress_context_background(user_id, turn)` in a background
+task. `turn` is that turn only: the user's message and the reply as the assistant saw them,
+each with a [`_memory_source`](REFERENCE.md#history-items) once it is in your log. Kinmem
+reads the older unsummarized turns from your log, uses the passed text for the passed rows,
+and marks what it summarizes in your log. The call never raises.
+
+**Store the turn before the call.** Only a row with an id can be marked summarized. Other
+orders lose nothing and summarize nothing twice:
+
+| What is in your log at the call | What Kinmem does |
+| --- | --- |
+| both messages, passed with their `_memory_source` | Reads the unsummarized rows up to the reply. |
+| neither (stored after the call), passed without `_memory_source` | Reads every unsummarized row already in the log; this turn is summarized after a later call. |
+| the message, not yet the reply | Reads up to the message; the reply waits for a later call. |
+| the same turn passed twice | Rows already summarized are skipped; the second call usually does nothing. |
+| a reply stored after the next question | Set its `reply_to` to its question: it is summarized right after that question's exchange (otherwise in log order). |
+| a passed text that differs from its row (same id) | Event `("memory.l1", "source_mismatch")`; the row is summarized as stored. |
+
+Passing more of the conversation than the turn (the whole window, as earlier versions asked)
+still works.
 
 Each call processes at most one queued batch. If batches can pile up (many short turns, a
 provider outage), also run `stores.for_user(user_id).update_from_compression(user_id, log)`

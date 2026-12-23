@@ -70,7 +70,7 @@ async def main():
             history.append(log.append(uid, "user", text, timestamp=f"2026-05-{day:02}"))
             history.append(log.append(uid, "assistant", "Thanks for telling me.", timestamp=f"2026-05-{day:02}"))
         print("Write: summarize the oldest turns, queue them, update the profile")
-        await compressor.compress_context_background(uid, history)
+        await compressor.compress_context_background(uid, history[-2:])   # the last turn
         summary = log.get_latest_l1_aggregate(uid)
         records = profiles.load_profile(uid)[0]["records"]
         print("Summary:", summary and summary["content"])

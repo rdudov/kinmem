@@ -7,6 +7,19 @@ every breaking change is listed here.
 
 ### Added
 
+- The initial load: `ProfileBootstrap(compressor, store).run(user_id)` builds a user's first
+  profile from the whole conversation already in the log and stores it with `create_profile`,
+  the way the benchmarked `ours` was seeded (moved from `benchmark/bench/systems/seed.py`, same
+  prompts): the unsummarized backlog is summarized in pieces of up to 20 messages / 20,000
+  characters without queueing writer batches, then facts, records and stories come from the
+  user's own messages with `memory_backfill_discovery`, `_records` and `_tracks` calls
+  (`SERVICE`). `plan(user_id)` counts the calls before any is made (`BootstrapPlan`, with
+  `seconds(per_call)`); every received reply is kept in `progress` so an interrupted load
+  continues without repeating a request. `create_profile` is documented as storing only the
+  given JSON.
+- `ContextCompressor(..., events=)`: events `("memory.l1", "backlog")` and
+  `("memory.l1", "source_mismatch")`.
+
 - The reply context out of the box: `ContextAssembler(compressor).assemble(user_id, message,
   history)` returns what the benchmarked `ours` put before the reply model, now from the
   library instead of benchmark code: the recent window, the five newest summaries, a search of
@@ -65,6 +78,20 @@ every breaking change is listed here.
   the extra.
 
 ### Breaking
+
+- `compress_context_background(user_id, turn)`: pass only the finished turn (the user's
+  message and the reply), stored in your log first if you can. Older unsummarized turns are
+  read from the log; a row is marked only through a valid id whose log text matches the passed
+  text (otherwise `source_mismatch`); a turn without ids no longer blocks compression (the log's
+  unsummarized rows are taken); a late answer is ordered after its question by `reply_to`.
+  Passing the whole conversation still works. The parameter was renamed from
+  `last_context_messages`.
+- A backlog (more than `max_pairs` exchanges to summarize at once: a long history without the
+  initial load) is no longer sent in one unbounded `context_compression_l1` call whose writer
+  batch the profile writer could read only in part: the background call summarizes the oldest
+  turn-sized piece with a `backlog` event, and `prepare_context` does not summarize it on the
+  reply path.
+- `benchmark/bench/systems/seed.py` is removed; `ours` seeds with `ProfileBootstrap`.
 
 - `examples/sqlite_chat.py` no longer defines its own `ChatLog`; use `SQLiteConversationLog`
   (`append(user_id, role, content, *, timestamp=...)`, tables prefixed `kinmem_`, retry time

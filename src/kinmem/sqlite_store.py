@@ -92,7 +92,12 @@ class SQLiteProfileStore:
         self.db.execute("RELEASE kinmem_write")
 
     def create_profile(self, user_id: str, profile: dict) -> None:
-        """Store a first profile. An existing profile is never replaced (sqlite3.IntegrityError)."""
+        """Store `profile` as the user's first profile. An existing profile is never replaced (sqlite3.IntegrityError).
+
+        Only stores the JSON: it calls no model and reads no history. For a user who already
+        has a conversation, `kinmem.ProfileBootstrap` builds the first profile from the whole
+        log (and calls this); see its docstring for the number of model calls and the time.
+        """
         with self._write():
             self.db.execute("INSERT INTO kinmem_profiles(assistant_id, user_id, version, profile) VALUES (?,?,?,?)",
                             (self.assistant_id, str(user_id), secrets.randbits(62), _dump(profile)))

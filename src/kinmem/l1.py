@@ -1,6 +1,7 @@
 """L1 compression: old turns leave the recent window as dated summaries and queue a writer batch."""
 
 import asyncio
+import hashlib
 import logging
 from datetime import datetime
 from weakref import WeakValueDictionary
@@ -10,11 +11,26 @@ from .compression_prompts import (
     LEVEL1_COMPRESS_SYSTEM_PROMPT,
     LEVEL1_COMPRESS_USER_PROMPT,
 )
-from .contracts import WRITER, ContextSource, ConversationLog, ModelCall, ModelGateway, WindowSettings
+from .contracts import (WRITER, ContextSource, ConversationLog, EventSink, ModelCall, ModelGateway, WindowSettings,
+                        no_events)
 from .text import PERSISTED_FILE_BLOCK, embedded_image_notice, redact_embedded_image_data
 from .window import filter_history_by_limits, source_id
 
 logger = logging.getLogger(__name__)
+
+
+def _answers_after_questions(rows: List[Dict]) -> List[Dict]:
+    """`rows` in log order, each answer whose `reply_to` is an earlier listed question moved to that question's exchange."""
+    questions = {row['id'] for row in rows if row['role'] == 'user'}
+    answers: Dict[int, List[Dict]] = {}
+    order = []
+    for row in rows:
+        question = row.get('reply_to')
+        if row['role'] != 'user' and question in questions and question < row['id']:
+            answers.setdefault(question, []).append(row)
+        else:
+            order.append(row)
+    return [moved for row in order for moved in (row, *answers.get(row['id'], ()))]
 
 
 class ContextCompressor:
@@ -22,11 +38,15 @@ class ContextCompressor:
 
     def __init__(self, database_manager: ConversationLog,
                  gateway: ModelGateway, assistant_id: str, *,
-                 memory_stores=None, window: WindowSettings | Callable[[], WindowSettings] | None = None):
+                 memory_stores=None, window: WindowSettings | Callable[[], WindowSettings] | None = None,
+                 events: EventSink | None = None):
         self.database_manager = database_manager
         self.gateway = gateway
         self.assistant_id = assistant_id
         self.memory_stores = memory_stores
+        self._events = events or no_events
+        # Users whose initial load (kinmem.bootstrap) holds their lock: a reply never waits for it.
+        self._bootstrapping: set[str] = set()
         # A callable so the host can keep reading its own live settings.
         self._window = window if callable(window) else (lambda: window or WindowSettings())
 
@@ -42,20 +62,53 @@ class ContextCompressor:
             self._locks[user_id] = lock
         return lock
 
-    def _pending_snapshot(self, user_id: str, history: List[Dict]) -> List[Dict]:
-        """Keep older rows first, then use the conversation's own exchange order.
+    def _report(self, event: str, **fields) -> None:
+        try:
+            self._events("memory.l1", event, **fields)
+        except Exception:
+            logger.exception("Event handler failed")
 
-        An answer may finish after another turn. Its SQLite timestamp records
-        completion, while the live context places it next to its question.
+    def _pending_snapshot(self, user_id: str, passed: List[Dict]) -> List[Dict]:
+        """The unsummarized rows of the log, in conversation order, with the passed messages' own text.
+
+        `passed` is what the host handed in: the turn, or more of the conversation. A passed
+        message counts only if its `_memory_source` is valid and the log row with that id holds
+        the same text (else `source_mismatch` is reported and the row is treated as any other
+        log row). Rows up to the newest such id are taken; without one (the turn is not in the
+        log yet), every unsummarized row is. An answer may be stored after the next question:
+        a log row answering an earlier question (`reply_to`) follows that question's exchange,
+        and the passed rows keep their passed order, as one block where the first of them stands.
         """
-        ids = [source_id(user_id, self.assistant_id, m) for m in history]
-        horizon = max((i for i in ids if i is not None), default=0)
-        if not horizon:
+        logged = _answers_after_questions(self.database_manager.get_messages_without_aggregate(user_id))
+        rows = {r['id']: r for r in logged}
+        bound = []
+        for message in passed:
+            message_id = source_id(user_id, self.assistant_id, message)
+            if message_id is None:
+                continue
+            row = rows.get(message_id)
+            if row is not None and hashlib.sha256(row['content'].encode()).hexdigest() \
+                    != message['_memory_source']['sha256']:
+                logger.warning('Message %s differs from its log row; not using the passed text', message_id)
+                self._report('source_mismatch', message_id=message_id)
+                continue
+            bound.append((message_id, message))
+        if not bound:
+            return logged
+        horizon = max(message_id for message_id, _ in bound)
+        ordered = [row for row in logged if row['id'] <= horizon]
+        texts = {}
+        for message_id, message in bound:
+            texts.setdefault(message_id, message['content'])
+        live = [{**rows[i], 'content': text} for i, text in texts.items() if i in rows]
+        if not live:
             return []
-        rows = {r['id']: r for r in self.database_manager.get_messages_without_aggregate(user_id)
-                if r['id'] <= horizon}
-        live = [rows.pop(i) for i in ids if i in rows]
-        return [*rows.values(), *live] if live else []
+        at = next(n for n, row in enumerate(ordered) if row['id'] in texts)
+        rest = [row for row in ordered if row['id'] not in texts]
+        return [*rest[:at], *live, *rest[at:]]
+
+    def _exchanges(self, rows: List[Dict]) -> int:
+        return sum(row['role'] == 'user' for row in rows)
 
     async def prepare_context(self, user_id: str, context_manager: ContextSource,
                               current_message: str, before_message=None):
@@ -78,6 +131,13 @@ class ContextCompressor:
             return visible, summary, pending[:cut]
 
         visible, summary, missing = read_window()
+        if missing and (user_id in self._bootstrapping or self._exchanges(missing) > self._window().max_pairs):
+            # A backlog is summarized in the background (or by kinmem.bootstrap), never in one
+            # call on the reply path. This reply goes without the gap.
+            logger.warning('%d unsummarized messages before the window of %s; not waiting for them',
+                           len(missing), user_id)
+            self._report('backlog', pending=len(missing), compressing=0)
+            return visible, summary
         if missing:
             async with self._lock(user_id):
                 # The background writer may have finished while we waited.
@@ -89,12 +149,15 @@ class ContextCompressor:
                     visible, summary = context_manager.context_window(user_id, current_message, history)
         return visible, summary
 
-    async def compress_context_background(self, user_id: str,
-                                          last_context_messages: List[Dict]) -> None:
-        """Compress one small complete prefix of the committed turn snapshot."""
+    async def compress_context_background(self, user_id: str, turn: List[Dict]) -> None:
+        """Compress one small complete prefix of the unsummarized conversation after a turn.
+
+        `turn` is the user's message and the reply, as the assistant saw them, each with its
+        `_memory_source` once it is in the log. Older unsummarized turns are read from the log.
+        """
         try:
             async with self._lock(user_id):
-                messages = await self._find_messages_to_compress(user_id, last_context_messages)
+                messages = await self._find_messages_to_compress(user_id, turn)
                 if messages:
                     await self._create_level1_aggregate(
                         user_id, messages, self.database_manager.get_latest_l1_aggregate(user_id),
@@ -106,19 +169,33 @@ class ContextCompressor:
         except Exception:
             logger.exception('Background compression failed for %s', user_id)
 
-    async def _find_messages_to_compress(self, user_id: str,
-                                         last_context_messages: List[Dict]) -> List[Dict]:
+    async def _find_messages_to_compress(self, user_id: str, turn: List[Dict]) -> List[Dict]:
+        if not turn:
+            return []
+        pending = self._pending_snapshot(user_id, turn)
+        cut = self._prefix_cut(pending)
+        if self._exchanges(pending[:cut]) > self._window().max_pairs:
+            chunk = self.backlog_chunk(pending)
+            logger.warning('%d unsummarized messages for %s; summarizing the oldest %d', cut, user_id, chunk)
+            self._report('backlog', pending=cut, compressing=chunk)
+            cut = chunk
+        return pending[:cut]
+
+    def backlog_chunk(self, pending: List[Dict]) -> int:
+        """How many of the oldest `pending` rows compression after each turn would have summarized first."""
+        ends = [i for i, row in enumerate(pending) if row['role'] == 'user'][1:] + [len(pending)]
+        return next((cut for end in ends if (cut := self._prefix_cut(pending[:end]))), 0)
+
+    def _prefix_cut(self, pending: List[Dict]) -> int:
+        """Length of the oldest whole exchanges of `pending` that no longer fit the window, or 0."""
         window_settings = self._window()
         CONTEXT_MAX_CHARS = window_settings.max_chars
         CONTEXT_MAX_PAIRS = window_settings.max_pairs
         CONTEXT_MIN_PAIRS = window_settings.min_pairs
 
-        if not last_context_messages or source_id(user_id, self.assistant_id, last_context_messages[-1]) is None:
-            return []
-        pending = self._pending_snapshot(user_id, last_context_messages)
         starts = [i for i, row in enumerate(pending) if row['role'] == 'user']
         if len(starts) <= CONTEXT_MIN_PAIRS:
-            return []
+            return 0
         # Allow up to 10% for the next input. With only two eligible rows
         # reserve a third as much so a short batch can grow while it fits.
         limit = starts[-CONTEXT_MIN_PAIRS]
@@ -131,9 +208,8 @@ class ContextCompressor:
         )
         overflow = len(pending) - len(window)
         if not overflow:
-            return []
-        cut = next(i for i in starts if i >= min(limit, max(overflow, batch)))
-        return pending[:cut]
+            return 0
+        return next(i for i in starts if i >= min(limit, max(overflow, batch)))
 
     async def _create_level1_aggregate(self, user_id: str,
                                        messages_to_compress: List[Dict],

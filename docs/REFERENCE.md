@@ -10,7 +10,7 @@ The runnable programs are [`examples/quickstart.py`](../examples/quickstart.py),
 [`examples/sqlite_chat.py`](../examples/sqlite_chat.py) and
 [`examples/providers.py`](../examples/providers.py).
 
-- [Entry points](#entry-points): `ContextAssembler`, `QueryMemoryStores`, `QueryMemorySynthesizer`, `ContextCompressor`, `SQLiteConversationLog`, `SQLiteProfileStore`
+- [Entry points](#entry-points): `ContextAssembler`, `QueryMemoryStores`, `QueryMemorySynthesizer`, `ContextCompressor`, `SQLiteConversationLog`, `SQLiteProfileStore`, `ProfileBootstrap`
 - [Results](#results): `MemorySynthesisResult` and provenance
 - [Models](#models): `ModelCall`, `ModelReply`, `ModelGateway`, model classes
 - [Host protocols](#host-protocols): `ConversationLog`, `SearchableLog`, `BatchQueue`, `ProfileStore`, `ContextSource`
@@ -191,28 +191,41 @@ These limits are part of the mechanism, not settings. They are class attributes 
 ```python
 ContextCompressor(database_manager: ConversationLog, gateway: ModelGateway, assistant_id: str, *,
                   memory_stores: QueryMemoryStores | None = None,
-                  window: WindowSettings | Callable[[], WindowSettings] | None = None)
+                  window: WindowSettings | Callable[[], WindowSettings] | None = None,
+                  events: Callable[..., Any] | None = None)
 ```
 
 Keeps the recent window verbatim and turns older turns into L1 summaries. `assistant_id`
 must equal `database_manager.assistant_id`: history items of another assistant have no
 durable source and are never summarized. With
 `memory_stores`, each summary also queues a profile batch and triggers the writer.
-`window` may be a callable so the host can change its settings at run time.
+`window` may be a callable so the host can change its settings at run time. `events`
+receives the `memory.l1` [events](#events-logs-and-reason-codes).
 
-#### `compress_context_background` — after each committed turn
+#### `compress_context_background` — after each turn
 
 ```python
-async compress_context_background(user_id: str, last_context_messages: list[dict]) -> None
+async compress_context_background(user_id: str, turn: list[dict]) -> None
 ```
 
-`last_context_messages` is the committed conversation as the assistant saw it, oldest first,
-each item a [history item](#history-items). If the unsummarized part no longer fits the
-window, its oldest whole exchanges (at least six messages when there are that many, never
-the newest `min_pairs` exchanges) are summarized with one `context_compression_l1` call and
-stored by `database_manager.save_l1_batch`. Nothing is summarized if the last item has no
-valid durable source. Then, if the user has a profile, `update_from_compression` runs once,
-whether or not a summary was made. **Never raises**: every exception is logged on `kinmem.l1` as
+`turn` is the turn just finished: the user's message and the reply, oldest first, as the
+assistant saw them, each a [history item](#history-items); `_memory_source` is set for what is
+already in your log. Store both before the call (recommended): only a row with an id can be
+marked summarized. Kinmem reads the older unsummarized turns from the log
+(`get_messages_without_aggregate`), up to the newest valid id passed (all of them when none
+is), takes the passed text for the passed rows and orders the rows as the conversation went:
+a row answering an earlier question (`reply_to`) follows that question's exchange. A passed
+item whose row holds a different text is reported (`source_mismatch`) and that row is used
+like any other log row. Passing more of the conversation than the turn is accepted.
+
+If the unsummarized part no longer fits the window, its oldest whole exchanges (at least six
+messages when there are that many, never the newest `min_pairs` exchanges) are summarized
+with one `context_compression_l1` call and stored by `database_manager.save_l1_batch`. When
+those would be more than `max_pairs` exchanges (a backlog: a long history and no initial
+load, or many skipped calls), only the oldest piece that compression after each turn would
+have made is summarized, with a `backlog` event; each later call takes the next one. Then, if
+the user has a profile, `update_from_compression` runs once, whether or not a summary was
+made. **Never raises**: every exception is logged on `kinmem.l1` as
 `Background compression failed`. Run it off the reply path (for example
 `asyncio.create_task`).
 
@@ -226,7 +239,9 @@ async prepare_context(user_id: str, context_manager: ContextSource, current_mess
 Returns `context_manager.context_window(...)` unchanged: the visible messages and your
 summary of older turns. If background compression has fallen behind so that the window would
 skip messages that are neither visible nor summarized, it first summarizes them (one
-`context_compression_l1` call) and reads the window again. Optional: a host that never lets
+`context_compression_l1` call) and reads the window again; not when they are more than
+`max_pairs` exchanges or an initial load of that user is running (a `backlog` event; the
+reply goes without them). Optional: a host that never lets
 the window outrun compression does not need it.
 
 ### `SQLiteConversationLog`
@@ -260,11 +275,42 @@ later (`RuntimeError` otherwise) and refuses a connection opened with `autocommi
 (`ValueError`). A write joins the transaction already open on the connection; without one it
 commits on its own.
 
+`create_profile` only stores the JSON it is given: it calls no model and reads no history.
+For a user with a conversation already in the log use [`ProfileBootstrap`](#profilebootstrap),
+which builds the profile from the whole history and calls `create_profile`.
 `create_profile` stores a first profile at a random 62-bit version, so a profile deleted and
 created again practically never restarts at a version a running handle still holds: the draw
 makes a repeat negligibly unlikely rather than impossible. It is not part of the protocol: the
 library never creates profiles, your application does. It never replaces an existing
 profile (`sqlite3.IntegrityError`). See [the profile format](#profile-json).
+
+### `ProfileBootstrap`
+
+```python
+ProfileBootstrap(compressor: ContextCompressor, store, *, settings: BootstrapSettings | None = None,
+                 progress: dict | None = None, save_progress: Callable[[dict], None] | None = None)
+plan(user_id: str) -> BootstrapPlan
+async run(user_id: str) -> dict | None
+```
+
+The initial load: a user's first profile from the whole conversation already in the log, as
+the benchmarked `ours` was seeded. The compressor's log must implement
+[`SearchableLog`](#searchablelog); `store` needs `create_profile` and `load_profile`
+(`SQLiteProfileStore`). `run` holds the user's compression lock: it summarizes the backlog in
+pieces of up to 20 messages / 20,000 characters without queueing writer batches, builds the
+profile from the user's own messages (`memory_backfill_discovery`, `memory_backfill_records`,
+`memory_backfill_tracks`, all `SERVICE`), stores it with `create_profile` and returns it.
+None, with nothing stored, when the history gives no records or no core record. Raises
+`ValueError` if the user already has a profile and `RuntimeError` if a summary was not stored.
+`plan` counts the calls without making any: `BootstrapPlan(backlog_messages, summary_calls,
+user_messages, user_chars, discovery_calls, merge_calls, story_calls, concurrency)`,
+`.model_calls`, `.seconds(per_call=10.0)`. `summary_calls` and `discovery_calls` are exact,
+`merge_calls` is 14 (one per section; another per 60 facts beyond that in one section).
+Rough size: 2,000 short messages need about 100 summary and 3 discovery calls, some
+20 minutes at 10 s a call. Every usable reply is kept in `progress` and `save_progress` is
+called after each: a later `run` with the saved `progress` sends no request again whose reply
+it has, and summaries already stored stay. The module docstring of `kinmem/bootstrap.py` has
+the steps and more figures.
 
 ## Results
 
@@ -509,7 +555,7 @@ user message and the assistant messages that follow it.
 
 ### History items
 
-What you pass to `compress_context_background` and return from
+What you pass to `compress_context_background` (the turn) and return from
 `ContextSource.get_conversation_history`:
 
 ```python
@@ -531,7 +577,8 @@ What `get_messages_without_aggregate` and `get_messages_by_aggregate_id` return:
 ```python
 {"id": int, "timestamp": str,   # ISO 8601
  "role": "user" | "assistant", "content": str,
- "memory_context_only": bool}   # optional; True: forwarded or unattributed text, never evidence
+ "memory_context_only": bool,   # optional; True: forwarded or unattributed text, never evidence
+ "reply_to": int | None}        # optional; the question an answer replies to: orders a late answer
 ```
 
 ### Queued rows
@@ -604,15 +651,15 @@ can make every read fall back to `raw`; check them before you store a profile. T
 
 ## Events, logs and reason codes
 
-Pass a callable as `events=` to `QueryMemoryStores` (or `QueryMemorySynthesizer`) and to
-`kinmem.providers.from_env`. It is called as `events(component, event, **fields)`. Events
+Pass a callable as `events=` to `QueryMemoryStores` (or `QueryMemorySynthesizer`),
+`ContextCompressor` and `kinmem.providers.from_env`. It is called as `events(component, event, **fields)`. Events
 never carry message text.
 
 **Your callback must not raise.** Only some call sites guard it:
 
 | Event | If your callback raises |
 | --- | --- |
-| `memory.profile`, `kinmem.providers` | Logged and ignored. |
+| `memory.profile`, `memory.l1`, `kinmem.providers` | Logged and ignored. |
 | `memory.eviction` | The eviction plan counts as failed: the update proceeds only if it still fits, otherwise the attempt fails with `eviction_plan_unavailable` (a counted failure). |
 | `memory.raw_input` | The `memory_raw_compact` call is skipped; `synthesize` returns curated memory only, with `fallback_reason` `"raw_compaction:<Exception>"`. |
 | `memory.synthesis` | The exception propagates out of `synthesize`. |
@@ -626,6 +673,8 @@ Catch and log inside the callback if your sink can fail.
 | `("memory.eviction", "planned")` | `eviction_blocks`, `eviction_order`, `eviction_order_by_code`, `eviction_titles`, `eviction_shown`, `eviction_planned`, `eviction_titled_by_model`, `eviction_titled_by_code` | Archive moves were planned; `eviction_order` and `eviction_titles` are `"model"` or `"code"` (fallback). |
 | `("memory.raw_input", "prepared")` | `memory_source_ids`, `memory_context_sha256`, `fragment_count`, `text_length` | Before the reader call: which rows it will see. |
 | `("memory.synthesis", "prepared")` | `memory_path`, `memory_fallback_reason`, `memory_context_sha256`, `memory_source_ids`, `memory_provenance`, `text_length` | A synthesized read finished (not emitted on the `raw` path). |
+| `("memory.l1", "backlog")` | `pending`, `compressing` | More unsummarized messages than one call should take: `compressing` of the `pending` oldest are summarized now (0 on the reply path). Run `ProfileBootstrap` for a user with a long history. |
+| `("memory.l1", "source_mismatch")` | `message_id` | A passed history item's text differs from its log row; the row is summarized as stored. |
 | `("kinmem.providers", "call")` | `provider`, `model`, `reasoning`, `purpose`, `model_class`, `user_id`, `outcome`, `max_tokens`, `finish_reason`, `refused`, `usage`, `latency_ms`, and on failure `error`, `http_status` | Every provider call. `outcome`: `ok`, `empty`, `truncated`, `reasoning_exhausted`, `refused`, `failed`. |
 
 **Reason codes** (`reason` of `deferred` and `dropped`, and of their log lines) are constants
@@ -672,6 +721,9 @@ more than the model class. "JSON" replies may be bare or inside one Markdown cod
 | `memory_query_select` | `SERVICE` | read: choose records and events | `synthesis.synthesize` | 1,800 | yes | `{"record_ids": [...], "histories": [{"track_id": "t01", "event_ids": [...]}], "archive_topic_ids": [...]}` (the last only when the profile has an archive). Unusable: `path="raw"`. |
 | `memory_archive_select` | `SERVICE` | read: rows from requested archive topics | `synthesis._select_archived` | 1,800 | yes | `{"record_ids": [...], "histories": [...]}`. Failure: `fallback_reason="archive:..."`. |
 | `memory_raw_compact` | `READER` | read: a note from search hits | `synthesis.synthesize` | 5,096 | no | A short plain-text note citing `db:<id>`. Empty: `fallback_reason="raw_compaction:..."`. |
+| `memory_backfill_discovery` | `SERVICE` | initial load: facts and events from ≤40,000 characters of user messages | `bootstrap.ProfileBootstrap.run` | 6,000 | no | `{"facts": [...], "events": [...]}`. Unusable: asked once more, then that batch adds nothing. |
+| `memory_backfill_records` | `SERVICE` | initial load: merge one section's facts into records | `bootstrap.ProfileBootstrap.run` | 4,000 | no | `{"records": [...]}`. Unusable: asked once more, then no records from those facts. |
+| `memory_backfill_tracks` | `SERVICE` | initial load: cluster event topics into stories | `bootstrap.ProfileBootstrap.run` | 4,000 | no | `{"tracks": [...]}`. Unusable: asked once more, then no stories. |
 | `search_keywords` | `SERVICE` | reply context: search phrases, and the keyword index of a user message | `search.search_phrases` (`ContextAssembler.assemble`, `index_message`) | 256 | yes | `{"main_topic": "...", "keywords": [...], "keywords_alt": [...]}`. Unusable: no search, an empty index. |
 
 The scripted gateways in [`examples/quickstart.py`](../examples/quickstart.py) and
@@ -722,7 +774,7 @@ keys of its providers are required. With `session=` all calls share your `aiohtt
 | Module | Responsibility | Main names |
 | --- | --- | --- |
 | `contracts.py` | Everything the host provides or receives: model classes, `ModelCall`/`ModelReply`, the protocols, settings, reason codes. Reads no environment. | `ModelGateway`, `ConversationLog`, `BatchQueue`, `ProfileStore`, `ContextSource`, `MemorySettings`, `WindowSettings` |
-| `l1.py` | Write, step 1: choose the old prefix, summarize it, store the summary and queue the batch; trigger the writer. | `ContextCompressor.compress_context_background`, `prepare_context`, `_find_messages_to_compress`, `_create_level1_aggregate` |
+| `l1.py` | Write, step 1: read the unsummarized turns, choose the old prefix (a backlog piece by piece), summarize it, store the summary and queue the batch; trigger the writer. | `ContextCompressor.compress_context_background`, `prepare_context`, `_pending_snapshot`, `_find_messages_to_compress`, `backlog_chunk`, `_create_level1_aggregate` |
 | `window.py` | Which exchanges stay verbatim; the durable source of a history item. | `filter_history_by_limits`, `source_id` |
 | `compression_prompts.py` | The L1 summary prompt. | `LEVEL1_COMPRESS_SYSTEM_PROMPT` |
 | `synthesis.py` | The profile handle. Write, step 2: take the head batch, prepare and publish the edit, count failures and drop. Compaction. Read: selection, archive, reader note, rendering with provenance. | `QueryMemoryStores`, `QueryMemorySynthesizer.update_from_compression`, `_prepare_profile_update`, `_failed`, `_drop`, `compact_histories`, `synthesize`, `_render`, `_raw_history_payload` |
@@ -736,6 +788,7 @@ keys of its providers are required. With `session=` all calls share your `aiohtt
 | `search.py` | Search phrases from a model, literal ranking and excerpts, the raw fallback lines. | `search_phrases`, `rank_hits`, `format_hits`, `keyword_index` |
 | `sqlite_log.py` | The reference conversation log with search. | `SQLiteConversationLog` |
 | `sqlite_store.py` | The reference profile store. | `SQLiteProfileStore` |
+| `bootstrap.py` | The initial load: backlog summaries, then a first profile from the user's messages. | `ProfileBootstrap`, `BootstrapPlan`, `BootstrapSettings` |
 | `providers/adapter.py` | The shared request path of the adapters. | `Adapter`, `Route`, `Answer` |
 | `providers/deepseek.py`, `gemini.py`, `openrouter.py` | One provider each: request body and response parsing. | `DeepSeek`, `Gemini`, `OpenRouter` |
 | `providers/gateway.py` | Class → route, the presets, the one reader of keys. | `ProviderGateway`, `MEASURED_ROUTES`, `OPENROUTER_ROUTES`, `from_env` |

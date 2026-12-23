@@ -8,8 +8,8 @@ The reply context is `kinmem.ContextAssembler.assemble`, the call an application
    user turn's phrases are stored as its keyword index (`ContextAssembler.index_message`);
 3./4. records (cards) and stories:
    * seeding: when the replay passes `ours_seed_at` the first profile is built from the
-     user's messages so far (`bench.systems.seed`) and stored with
-     `SQLiteProfileStore.create_profile`, as a host enables memory for a user;
+     user's messages so far by kinmem's initial load (`kinmem.ProfileBootstrap`), as a host
+     enables memory for a user with a history;
    * growth: from then on every L1 summary queues a batch in the same SQLite transaction,
      and `compress_context_background` runs `update_from_compression` (the `writer` role),
      followed by story compaction (the `compaction` role) when the profile fills;
@@ -26,13 +26,12 @@ import json
 import logging
 from pathlib import Path
 
-from kinmem import MemorySettings, QueryMemoryStores
+from kinmem import MemorySettings, ProfileBootstrap, QueryMemoryStores
 
 from bench import clock
 from bench.dataset import parse_ts
 from bench.host import USER_ID
 from bench.systems.compressed import Compressed
-from bench.systems.seed import Seeder
 
 log = logging.getLogger("bench.ours")
 
@@ -82,18 +81,15 @@ class Ours(Compressed):
 
     async def seed(self):
         self.seed_tries += 1
-        rows = self.log.rows("SELECT id, timestamp, content FROM kinmem_messages WHERE user_id=? AND role='user' "
-                             "AND content != '' ORDER BY timestamp, id", USER_ID)
-        if not rows:
+        bootstrap = ProfileBootstrap(self.compressor, self.log.profiles)
+        if not bootstrap.plan(USER_ID).user_messages:
             return
-        messages = [{"id": f"db:{r['id']}", "date": r["timestamp"][:10], "text": r["content"]} for r in rows]
-        profile = await Seeder(self.gateway, USER_ID).build(messages)
+        profile = await bootstrap.run(USER_ID)
         if profile is None:
             log.error("ours: seeding produced no records or no core ids (attempt %d of %d); without a profile "
                       "this is the raw path, not `ours`, and the checkpoint will be refused",
                       self.seed_tries, self.SEED_ATTEMPTS)
             return
-        self.log.profiles.create_profile(USER_ID, profile)
         log.info("ours: profile seeded with %d records, %d stories", len(profile["records"]), len(profile["tracks"]))
 
     async def drain(self, limit: int = 2000):

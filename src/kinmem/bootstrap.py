@@ -1,32 +1,73 @@
-"""The first profile of `ours`: built once from the user's own messages so far.
+"""Initial load: a user's first profile, built from the whole conversation already in the log.
 
-Kinmem never creates a profile by itself; the host seeds one (`SQLiteProfileStore.create_profile`)
-when memory is enabled for a user, and from then on the writer keeps it current. The replay
-seeds at `ours_seed_at` the way the measured host's backfill script did:
+Kinmem learns from turns as they are summarized, and only once the user has a profile. A host
+that enables memory for a user with a long history calls this once instead of storing a
+hand-made profile with `create_profile`:
 
-1. discover: batches of up to 40,000 characters of user messages -> dated facts (in one of
-   fourteen sections) and dated events of running topics;
-2. records: per section, merge repeated and contradicting facts into records and mark at most
-   six core records;
-3. tracks: cluster event topics into at most 20 stories of at most 40 events each;
-4. fit: drop middle events, then the oldest non-core records, until the profile fits
-   kinmem's active-profile budget.
+    plan = ProfileBootstrap(compressor, store).plan(user_id)     # no model calls
+    profile = await ProfileBootstrap(compressor, store).run(user_id)
 
-All calls go to the `cheap` role (model class SERVICE). An unparsable reply is asked once more.
+`run` holds the user's compression lock (background compression of that user waits; a reply
+never does) and
+
+1. summarizes the backlog: the unsummarized history, oldest first, in pieces of whole
+   exchanges as large as one summary holds (20 messages and at most the window's 20,000
+   characters), one `context_compression_l1` call (`WRITER`) each. No profile exists yet, so
+   nothing is queued for the writer; the profile is built in step 2. The newest exchanges
+   (at most what ordinary compression takes after a turn, plus the window) are left to it;
+2. discovers facts: the user's own messages (`memory_context_only` ones are left out) in
+   batches of up to 40,000 characters, one `memory_backfill_discovery` call each, four at a
+   time, returning dated facts in one of fourteen sections and dated events of running topics;
+3. merges records: per section with facts, one `memory_backfill_records` call per 60 facts
+   merges repeated and contradicting facts into records and marks at most six core records;
+4. builds stories: one `memory_backfill_tracks` call clusters event topics into at most 20
+   stories of at most 40 events each;
+5. fits the profile into the active-profile budget (middle events, then the oldest non-core
+   records are dropped) and stores it with `store.create_profile`.
+
+Steps 2-4 use model class `SERVICE` at temperature 0; an unparsable reply is asked once more.
+
+Cost and time. `plan` counts the calls before any is made: `summary_calls` (step 1) and
+`discovery_calls` (step 2) exactly, `merge_calls` as 14 (one per section, exact when no section
+collects more than 60 facts; each further 60 facts in one section add a call) and one story
+call. Each unusable reply adds a retry. Summaries run one after another, discovery four at a
+time, so the time is about `(summary_calls + ceil(discovery_calls / 4) + merge_calls + 1)`
+model latencies (`BootstrapPlan.seconds`). Summaries dominate: one call per 20 messages of
+backlog, or per 20,000 characters when messages are long. Counted by `plan` for 2,000
+messages (1,000 exchanges): about 100 summary and 3 discovery calls, some 20 minutes at 10 s
+a call, with short messages (100 and 400 characters); 163 and 8 (30 minutes) at 300 and
+3,000 characters; 489 and 50 (86 minutes) at 2,000 and 8,000. A history that compression
+already kept up with needs no summary calls.
+
+Resuming. Summaries are stored as they are made, so a run after a failure continues with the
+backlog that is left. Every usable reply of steps 2-4 is put in `progress["replies"]`, keyed
+by a digest of its request, and `save_progress(progress)` is called after each; pass the saved
+`progress` to the next run and no request whose reply was received is sent again. A message
+that arrived in between changes only the requests that contain it.
+
+The prompts and steps are those of the profile the published benchmark measured (`ours`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from typing import Callable, Optional
 
-from kinmem import SERVICE, ModelCall, QueryMemorySynthesizer
+from .contracts import SERVICE, ModelCall
+from .l1 import ContextCompressor
+from .synthesis import QueryMemorySynthesizer
 
-log = logging.getLogger("bench.seed")
+logger = logging.getLogger(__name__)
+
+# Enough for any one user's history through SearchableLog.get_recent_messages.
+_ALL_MESSAGES = 2**31 - 1
 
 SECTIONS = [
     "identity", "family", "relationships", "work", "health", "hobbies",
@@ -74,13 +115,38 @@ def tracks_prompt(max_tracks: int) -> str:
 
 
 @dataclass(frozen=True)
-class SeedSettings:
+class BootstrapSettings:
     batch_chars: int = 40_000
     discovery_max_tokens: int = 6_000
     concurrency: int = 4
     section_batch_facts: int = 60
     max_tracks: int = 20
     max_events_per_track: int = 40
+
+
+@dataclass(frozen=True)
+class BootstrapPlan:
+    """The model calls `ProfileBootstrap.run` will make, counted from the log without calling a model."""
+
+    backlog_messages: int     # unsummarized messages in the log
+    summary_calls: int        # context_compression_l1 (WRITER), one after another; exact
+    user_messages: int        # the user's own messages the profile is built from
+    user_chars: int
+    discovery_calls: int      # memory_backfill_discovery (SERVICE), `concurrency` at a time; exact
+    merge_calls: int          # memory_backfill_records (SERVICE); see the module docstring
+    story_calls: int          # memory_backfill_tracks (SERVICE)
+    concurrency: int
+
+    @property
+    def model_calls(self) -> int:
+        return self.summary_calls + self.discovery_calls + self.merge_calls + self.story_calls
+
+    def seconds(self, per_call: float = 10.0) -> float:
+        """Expected duration when one model call takes `per_call` seconds (no retries)."""
+        if not self.user_messages:
+            return self.summary_calls * per_call
+        rounds = math.ceil(self.discovery_calls / max(1, self.concurrency))
+        return (self.summary_calls + rounds + self.merge_calls + self.story_calls) * per_call
 
 
 def parse_json_object(text: str) -> dict:
@@ -112,21 +178,34 @@ def _clean(value, limit: int) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-class Seeder:
+class _Seeder:
     """One user's messages turned into records, core ids and stories."""
 
-    def __init__(self, gateway, user_id: str, settings: SeedSettings = SeedSettings()):
+    def __init__(self, gateway, user_id: str, settings: BootstrapSettings, progress: dict,
+                 save_progress: Callable[[dict], None]):
         self.gateway, self.user_id, self.settings = gateway, user_id, settings
+        self.replies = progress.setdefault("replies", {})
+        self.progress, self.save_progress = progress, save_progress
+        self.calls = 0
 
     async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int) -> dict | None:
+        # A reply already received for exactly this request (an earlier, interrupted run) is reused.
+        key = hashlib.sha256(json.dumps([purpose, system_prompt, prompt, max_tokens]).encode()).hexdigest()
+        if key in self.replies:
+            return self.replies[key]
         for attempt in (1, 2):
+            self.calls += 1
             reply = await self.gateway.complete(ModelCall(
                 purpose=purpose, prompt=prompt, system_prompt=system_prompt, model_class=SERVICE,
                 max_tokens=max_tokens, temperature=0.0, user_id=self.user_id))
             try:
-                return parse_json_object(reply.content)
+                payload = parse_json_object(reply.content)
             except (ValueError, json.JSONDecodeError) as exc:
-                log.warning("unusable reply (%s, attempt %s): %s", purpose, attempt, exc)
+                logger.warning("unusable reply (%s, attempt %s): %s", purpose, attempt, exc)
+                continue
+            self.replies[key] = payload
+            self.save_progress(self.progress)
+            return payload
         return None
 
     async def build(self, messages: list[dict]) -> dict | None:
@@ -152,7 +231,15 @@ class Seeder:
                 facts.extend(self._facts(payload.get("facts"), allowed))
                 events.extend(self._events(payload.get("events"), allowed))
 
-        await asyncio.gather(*(run(batch) for batch in batches))
+        tasks = [asyncio.ensure_future(run(batch)) for batch in batches]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # Nothing of a failed run keeps calling models in the background.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
         facts.sort(key=lambda item: (item["dates"][0], item["source_ids"][0]))
         events.sort(key=lambda item: (item["date"], item["source_ids"][0]))
         return facts, events
@@ -259,6 +346,103 @@ class Seeder:
             if len(tracks) == self.settings.max_tracks:
                 break
         return tracks
+
+
+class ProfileBootstrap:
+    """Build a user's first profile from the log, on the host's compressor and profile store.
+
+    `compressor` is the host's ContextCompressor (its log must implement SearchableLog);
+    `store` is the ProfileStore with `create_profile` (`SQLiteProfileStore` has it).
+    """
+
+    def __init__(self, compressor: ContextCompressor, store, *, settings: BootstrapSettings | None = None,
+                 progress: dict | None = None, save_progress: Callable[[dict], None] | None = None) -> None:
+        self.compressor = compressor
+        self.log = compressor.database_manager
+        self.store = store
+        self.settings = settings or BootstrapSettings()
+        self.progress = progress if progress is not None else {}
+        self.save_progress = save_progress or (lambda _progress: None)
+
+    def _backlog(self, pending: list[dict]) -> int:
+        """Rows of `pending` to summarize next while it is a backlog, else 0.
+
+        Whole exchanges from the oldest, as many as one summary holds (the compressor's
+        `L1_MESSAGES_THRESHOLD` messages and the window's `max_chars`), at least one exchange,
+        never beyond the prefix ordinary compression would take.
+        """
+        compressor = self.compressor
+        cut = compressor._prefix_cut(pending)
+        if compressor._exchanges(pending[:cut]) <= compressor._window().max_pairs:
+            return 0
+        starts = [i for i, row in enumerate(pending[:cut]) if row["role"] == "user"][1:] + [cut]
+        chunk, chars = starts[0], sum(len(row.get("content", "")) for row in pending[:starts[0]])
+        for end in starts[1:]:
+            more = sum(len(row.get("content", "")) for row in pending[chunk:end])
+            if end > compressor.L1_MESSAGES_THRESHOLD or chars + more > compressor._window().max_chars:
+                break
+            chunk, chars = end, chars + more
+        return chunk
+
+    def _user_messages(self, user_id: str) -> list[dict]:
+        rows = reversed(self.log.get_recent_messages(user_id, _ALL_MESSAGES))
+        return [{"id": f"db:{row['id']}", "date": str(row["timestamp"])[:10], "text": row["content"]}
+                for row in rows
+                if row["role"] == "user" and row["content"] and not row.get("memory_context_only")]
+
+    def plan(self, user_id: str) -> BootstrapPlan:
+        user_id = str(user_id)
+        pending = self.compressor._pending_snapshot(user_id, [])
+        backlog, summaries = len(pending), 0
+        while chunk := self._backlog(pending):
+            pending = pending[chunk:]
+            summaries += 1
+        messages = self._user_messages(user_id)
+        return BootstrapPlan(
+            backlog_messages=backlog, summary_calls=summaries, user_messages=len(messages),
+            user_chars=sum(len(m["text"]) for m in messages),
+            discovery_calls=len(batch_messages(messages, self.settings.batch_chars)),
+            merge_calls=len(SECTIONS) if messages else 0, story_calls=1 if messages else 0,
+            concurrency=self.settings.concurrency)
+
+    async def run(self, user_id: str) -> Optional[dict]:
+        """Summarize the backlog, build the profile and store it; return it.
+
+        Returns None and stores nothing when the history yields no records or no core
+        record. Raises ValueError if the user already has a profile, and RuntimeError if a
+        summary could not be stored (run again to continue).
+        """
+        user_id = str(user_id)
+        if self.store.load_profile(user_id) is not None:
+            raise ValueError("the user already has a profile; the initial load builds only the first one")
+        compressor = self.compressor
+        compressor._bootstrapping.add(user_id)
+        try:
+            async with compressor._lock(user_id):
+                while True:
+                    pending = compressor._pending_snapshot(user_id, [])
+                    chunk = self._backlog(pending)
+                    if not chunk:
+                        break
+                    summary = await compressor._create_level1_aggregate(
+                        user_id, pending[:chunk], self.log.get_latest_l1_aggregate(user_id))
+                    if not summary:
+                        raise RuntimeError("an initial-load summary was not stored; run again to continue")
+                messages = self._user_messages(user_id)
+                if not messages:
+                    return None
+                seeder = _Seeder(compressor.gateway, user_id, self.settings, self.progress, self.save_progress)
+                profile = await seeder.build(messages)
+                if profile is None:
+                    logger.warning("Initial load for %s found no records or no core record; no profile stored",
+                                   user_id)
+                    return None
+                self.store.create_profile(user_id, profile)
+                logger.info("Initial load for %s: %d records, %d stories", user_id, len(profile["records"]),
+                            len(profile["tracks"]))
+                return profile
+        finally:
+            compressor._bootstrapping.discard(user_id)
 
 
 def fit_profile(records: list[dict], core_ids: list[str], tracks: list[dict], budget: int) -> dict:
