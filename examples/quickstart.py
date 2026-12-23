@@ -20,7 +20,7 @@ def create_profile(store: SQLiteProfileStore, user_id: str, first_message: dict)
         }],
         "tracks": [],
     }
-    store.create_profile(user_id, profile)
+    store.create_profile(user_id=user_id, profile=profile)
 
 
 class DemoGateway:
@@ -28,25 +28,25 @@ class DemoGateway:
 
     async def complete(self, call: ModelCall) -> ModelReply:
         if call.purpose == "memory_query_select":
-            return ModelReply('{"record_ids":["intro"],"histories":[]}')
+            return ModelReply(content='{"record_ids":["intro"],"histories":[]}')
         if call.purpose == "memory_raw_compact":
-            return ModelReply("Sam booked the night train for Friday (db:2).")
+            return ModelReply(content="Sam booked the night train for Friday (db:2).")
         raise ValueError(call.purpose)
 
 
 async def main():
     # Profiles live in the host's database; an in-memory one keeps the demo disposable.
     db = sqlite3.connect(":memory:")
-    store = SQLiteProfileStore(db, assistant_id="demo")
-    create_profile(store, "u1", {"id": 1, "role": "user", "timestamp": "2026-03-04",
-                                 "content": "Please call me Sam."})
-    stores = QueryMemoryStores(DemoGateway(), store)
-    assert stores.for_user("u2") is None
+    store = SQLiteProfileStore(connection=db, assistant_id="demo")
+    introduction = {"id": 1, "role": "user", "timestamp": "2026-03-04", "content": "Please call me Sam."}
+    create_profile(store=store, user_id="u1", first_message=introduction)
+    stores = QueryMemoryStores(gateway=DemoGateway(), store=store)
+    assert stores.for_user(user_id="u2") is None
     # The host searches only this user's messages.
     hits = [{"id": 2, "timestamp": "2026-03-07", "role": "user",
              "content": "I booked the night train for Friday."}]
-    memory = await stores.for_user("u1").synthesize(
-        "Was it Friday or Saturday?", "u1", raw_fragments=hits,
+    memory = await stores.for_user(user_id="u1").synthesize(
+        question="Was it Friday or Saturday?", user_id="u1", raw_fragments=hits,
     )
     print(memory.context)
     print("Message IDs:", [s["source_ids"] for s in memory.provenance])

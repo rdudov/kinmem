@@ -251,7 +251,7 @@ part and `fallback_reason` says what was skipped.
 | Selected per read | 6 core records, 8 records, 2 stories × 8 events, 2 archive topics | `MAX_QUERY_RECORDS`, `MAX_HISTORIES`, `MAX_EVENTS_PER_HISTORY` |
 | Reader input | 100,000 estimated tokens (UTF-8 bytes / 3) | `MemorySettings.raw_history_input_tokens` |
 | Returned block | 6,500 characters, of which the note up to 2,000 | `MAX_CONTEXT_CHARS`, `MAX_RAW_HISTORY_CONTEXT_CHARS` |
-| End-to-end read deadline | none: wrap `synthesize` yourself | — |
+| End-to-end read deadline | none: wrap `assemble` or `synthesize` in `asyncio.timeout` | — |
 
 Offsets in `provenance` address Python characters of the exact returned block. A `db:` citation
 in the reader's note records the model's attribution, which can be wrong.

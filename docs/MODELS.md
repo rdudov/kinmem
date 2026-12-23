@@ -24,7 +24,7 @@ with its token budget and expected reply.
 ## Ready adapters: `kinmem.providers`
 
 ```sh
-python -m pip install "kinmem[providers]"     # adds aiohttp; the core stays dependency-free
+python -m pip install ".[providers]"         # in a source checkout; adds aiohttp, the core stays dependency-free
 export DEEPSEEK_API_KEY=... GEMINI_API_KEY=...   # or only OPENROUTER_API_KEY
 ```
 

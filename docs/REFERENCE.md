@@ -34,7 +34,7 @@ async window(user_id: str, message: dict) -> tuple[list[dict], str]
 async index_message(user_id: str, message: dict) -> None
 ```
 
-The reply model's context, assembled as the benchmarked `ours` was. The compressor's log must
+The reply model's context, the same one the benchmark measured for Kinmem. The compressor's log must
 implement [`SearchableLog`](#searchablelog). `message` is the [history item](#history-items) of
 the user's new message, already stored in the log; a message that is not the row it names
 raises `TurnNotLogged` before any model call. The conversation before it is read from the log:
@@ -302,8 +302,8 @@ plan(user_id: str) -> BootstrapPlan
 async run(user_id: str) -> dict | None
 ```
 
-The initial load: a user's first profile from the whole conversation already in the log, as
-the benchmarked `ours` was seeded. The compressor's log must implement
+The initial load: a user's first profile from the whole conversation already in the log, the
+way the benchmark built Kinmem's first profile. The compressor's log must implement
 [`SearchableLog`](#searchablelog); `store` needs `create_profile` and `load_profile`
 (`SQLiteProfileStore`). `run` holds the user's compression lock: it summarizes the backlog in
 pieces of up to 20 messages / 20,000 characters without queueing writer batches, builds the
@@ -322,7 +322,7 @@ user_messages, user_chars, discovery_calls, merge_calls, story_calls, concurrenc
 for the history as it is now; `merge_calls` is an estimate of 14, one per profile section:
 the run makes none for a section the discovery found no facts for and one per 60 facts for
 each other section, so it can make fewer or more (see
-[Integration, step 3](INTEGRATION.md#3-create-profiles)).
+[Integration, step 5](INTEGRATION.md#5-create-profiles)).
 Rough size: 2,000 short messages need about 100 summary and 3 discovery calls, some
 20 minutes at 10 s a call. Every usable reply is kept in `progress` and `save_progress` is
 called after each: a later `run` with the saved `progress` sends no request again whose reply
@@ -759,7 +759,7 @@ exactly these shapes.
 
 ## `kinmem.providers`
 
-Optional: `pip install "kinmem[providers]"` (adds `aiohttp`). The core never imports it.
+Optional: `python -m pip install ".[providers]"` in a source checkout (adds `aiohttp`). The core never imports it.
 
 ```python
 from kinmem.providers import from_env

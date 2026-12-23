@@ -8,9 +8,10 @@ without a message store of its own can use as it is.
 ## 0. Install
 
 ```sh
-python -m pip install .                    # from a source checkout: the core, no dependencies
+git clone https://github.com/rdudov/kinmem.git && cd kinmem
+python -m pip install .                    # the core, no dependencies
 python -m pip install ".[providers]"       # plus kinmem.providers (aiohttp)
-python -m pip install /path/to/kinmem-0.1.0a1-py3-none-any.whl   # or a built wheel
+python -m pip install /path/to/kinmem-0.1.0a1-py3-none-any.whl   # or a wheel built with `python -m build`
 ```
 
 Python 3.11 or later. The bundled `SQLiteProfileStore` needs SQLite 3.26 or later. The examples
@@ -51,7 +52,34 @@ Use strict FIFO per user. Store `failures` and a retry time; the library decides
 is dropped. In production use durable transactions and a retry interval that suits your
 service (the example uses 300 seconds).
 
-## 3. Create profiles
+## 3. Supply a model gateway
+
+Use `kinmem.providers.from_env()` ([Models](MODELS.md)) or implement
+[`ModelGateway`](REFERENCE.md#modelgateway-protocol): map each model class to a model, respect
+`max_tokens`, `timeout` and, if your provider supports it, `json_schema`; return
+`ModelReply("")` on any failure; return truncated text as received.
+
+## 4. Bind users
+
+```python
+# Fragment: `connection` is your SQLite database, `log` your log of step 2, `gateway` the gateway of step 3.
+from kinmem import ContextCompressor, QueryMemoryStores, SQLiteProfileStore
+
+profiles = SQLiteProfileStore(connection=connection, assistant_id=log.assistant_id)  # or your ProfileStore
+stores = QueryMemoryStores(gateway=gateway, store=profiles, events=report_event)      # report_event: your monitoring
+compressor = ContextCompressor(database_manager=log, gateway=gateway, assistant_id=log.assistant_id,
+                               memory_stores=stores)
+```
+
+- One `QueryMemoryStores` per assistant; it caches a handle per user.
+- Pass only a **trusted string account ID** from your authentication. A handle refuses another
+  user's ID and a log of another assistant (`PermissionError`). No other profile is ever
+  substituted for a missing one.
+- `events=` receives [events](REFERENCE.md#events-logs-and-reason-codes); send at least
+  `("memory.profile", "dropped")` to your monitoring. The callback must not raise: on the read
+  path an exception from it changes or aborts `synthesize`.
+
+## 5. Create profiles
 
 Memory starts for a user when your application gives them a first profile; Kinmem does not
 create one on its own. The write path (step 6) reads the user's unsummarized history from your
@@ -59,19 +87,21 @@ log and summarizes it, but it learns facts for the profile only from the turns s
 the profile exists.
 
 **A user with a history already in your log** (you add Kinmem to a running chat, or import a
-conversation): run the initial load once per user, after the steps above (it needs the log,
-the store and a gateway; see step 5 for `compressor`). Without it, everything said before the
-profile is missing from memory, and a long unsummarized history is summarized only one small
-piece per turn (event `("memory.l1", "backlog")`).
+conversation): run the initial load once per user, with the `compressor` and `profiles` of
+step 4. Without it, everything said before the profile is missing from memory, and a long
+unsummarized history is summarized only one small piece per turn (event
+`("memory.l1", "backlog")`).
 
 ```python
 # Fragment
 from kinmem import ProfileBootstrap
 
-bootstrap = ProfileBootstrap(compressor, store, progress=saved_or_none, save_progress=save)
-plan = bootstrap.plan(user_id)                 # counts the model calls, calls no model
+bootstrap = ProfileBootstrap(compressor=compressor, store=profiles,
+                             progress=saved_progress,       # what save_progress kept last time, or None
+                             save_progress=keep_progress)   # your function: store the dict for a resume
+plan = bootstrap.plan(user_id="u1")                 # counts the model calls, calls no model
 print(plan.model_calls, plan.seconds(per_call=10.0) / 60, "minutes")
-profile = await bootstrap.run(user_id)         # stores the profile; None if nothing was found
+profile = await bootstrap.run(user_id="u1")         # stores the profile; None if nothing was found
 ```
 
 It summarizes the unsummarized history (one `WRITER` call per 20 messages, or per 20,000
@@ -106,13 +136,14 @@ from a short introduction the user confirmed (see `create_profile` in
 not read the history, so it is no substitute for the initial load of a user who has one:
 
 ```python
-# Fragment: `store` is a SQLiteProfileStore, `message` a row of your log.
-store.create_profile(user_id, {
+# Fragment
+first = log.append(user_id="u2", role="user", content="Please call me Sam.")   # or a row your log returns
+profiles.create_profile(user_id="u2", profile={
     "user_name": "Sam",          # optional: the name your account holds; archive titles omit it
     "core_ids": ["intro"],
     "records": [{"id": "intro", "subject": "User", "field": "Introduction",
-                 "value": "Please call me Sam.", "status": "current",
-                 "dates": [message["timestamp"][:10]], "source_ids": [f"db:{message['id']}"]}],
+                 "value": first["content"], "status": "current",
+                 "dates": [first["timestamp"][:10]], "source_ids": [f"db:{first['id']}"]}],
     "tracks": [],
 })
 ```
@@ -122,42 +153,29 @@ read fall back. Use a fact the user chose to share. Until a user has a profile,
 `QueryMemoryStores.for_user` returns None for them and nothing is queued.
 [Profile format](REFERENCE.md#profile-json).
 
-## 4. Supply a model gateway
-
-Use `kinmem.providers.from_env()` ([Models](MODELS.md)) or implement
-[`ModelGateway`](REFERENCE.md#modelgateway-protocol): map each model class to a model, respect
-`max_tokens`, `timeout` and, if your provider supports it, `json_schema`; return
-`ModelReply("")` on any failure; return truncated text as received.
-
-## 5. Bind users
-
-```python
-# Fragment
-stores = QueryMemoryStores(gateway, profile_store, events=report_event)
-compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores)
-```
-
-- One `QueryMemoryStores` per assistant; it caches a handle per user.
-- Pass only a **trusted string account ID** from your authentication. A handle refuses another
-  user's ID and a log of another assistant (`PermissionError`). No other profile is ever
-  substituted for a missing one.
-- `events=` receives [events](REFERENCE.md#events-logs-and-reason-codes); send at least
-  `("memory.profile", "dropped")` to your monitoring. The callback must not raise: on the read
-  path an exception from it changes or aborts `synthesize`.
-
 ## 6. Write after each turn
 
-**First store the turn in your log, then call**
-`asyncio.create_task(compressor.compress_context_background(user_id, turn))`. Storing first is
-a requirement, not advice: Kinmem summarizes and marks only rows your log holds. `turn` is
-that turn only: the user's message and the reply as the assistant saw them, each with its
-[`_memory_source`](REFERENCE.md#history-items). Kinmem reads the older unsummarized turns from
-your log and marks what it summarizes there (`aggregate_id`); it never writes or edits your
-messages.
+First store both messages of the turn in your log, then pass that turn:
 
-Most calls do nothing beyond reading the log: a summary, and with it a profile update, comes
-only when the unsummarized turns overflow the recent window, with chat-length messages on
-about one call in three ([Mechanism](MECHANISM.md#when-write-does-something)).
+```python
+# Fragment: `message` is the user's message you stored before the reply (step 7),
+# `reply_text` is what your model answered.
+import asyncio
+
+reply = log.append(user_id=user_id, role="assistant", content=reply_text)
+asyncio.create_task(compressor.compress_context_background(user_id=user_id, turn=[message, reply]))
+```
+
+Storing first is a requirement, not advice: Kinmem summarizes and marks only rows your log
+holds. `turn` is that turn only: the user's message and the reply as the assistant saw them,
+each with its [`_memory_source`](REFERENCE.md#history-items) (`SQLiteConversationLog.append`
+returns it; your own log builds the same entry for its row). Kinmem reads the older
+unsummarized turns from your log and marks what it summarizes there (`aggregate_id`); it never
+writes or edits your messages.
+
+Once enough unsummarized turns have accumulated to overflow the recent window, Kinmem
+summarizes the oldest of them and updates the profile from them; with chat-length messages
+that happens on about one call in three ([Mechanism](MECHANISM.md#when-write-does-something)).
 
 The call checks the turn at once, before any work is scheduled, and raises
 `kinmem.TurnNotLogged` (a `ValueError`; `reason`, `index`, `message_id`) for a wrong use;
@@ -174,7 +192,7 @@ raises.
 | a reply stored after the next question | Set its `reply_to` to its question: it is summarized right after that question's exchange (otherwise in log order). |
 
 Each call processes at most one queued batch. If batches can pile up (many short turns, a
-provider outage), also run `stores.for_user(user_id).update_from_compression(user_id, log)`
+provider outage), also run `stores.for_user(user_id).update_from_compression(user_id=user_id, database=log)`
 from a periodic job until `next_query_memory_batch` returns None.
 
 If the recent window outruns background compression, the reply path closes only a small gap.
@@ -183,33 +201,38 @@ When the unsummarized messages the window would leave out are at most 15 exchang
 reply. A larger gap, or any gap while an initial load of that user runs, is not summarized
 there: that reply goes without it (event `("memory.l1", "backlog")` with `compressing=0`), and
 the gap is summarized later off the reply path: by `compress_context_background`, one piece
-per turn, or by the initial load ([step 3](#3-create-profiles)) for a history that predates
+per turn, or by the initial load ([step 5](#5-create-profiles)) for a history that predates
 Kinmem. The messages stay in your log.
 
 ## 7. Build the reply context
 
-Use `ContextAssembler`: it builds the context the benchmark measured for Kinmem, and the
-quality figures hold only for it. Putting as much of the conversation as fits into the prompt
-is not the same thing.
+Use `ContextAssembler`: it builds the same context the benchmark measured for Kinmem, and
+the quality figures hold only for it. Putting as much of the conversation as fits into the
+prompt is not the same thing.
 
 ```python
 # Fragment
+import asyncio
+
 from kinmem import ContextAssembler, ContextSettings
 
-assembler = ContextAssembler(compressor, settings=ContextSettings())   # defaults: the measured recipe
+assembler = ContextAssembler(compressor=compressor, settings=ContextSettings())   # defaults: the measured recipe
 
-async def reply(user_id, message):
-    # `message` is the user's new message, already stored, with its `_memory_source`.
-    # Kinmem reads the conversation before it from your log.
-    context = await assembler.assemble(user_id, message)
-    return context.text, context.recent
+async def reply_prompt(user_id, text):
+    message = log.append(user_id=user_id, role="user", content=text)   # store it first
+    async with asyncio.timeout(10):            # Kinmem sets no time limit on the whole call
+        context = await assembler.assemble(user_id=user_id, message=message)
+    system = f"{YOUR_INSTRUCTIONS}\n\n{context.text}"
+    messages = [{"role": m["role"], "content": m["content"]} for m in [*context.recent, message]]
+    return message, system, messages           # send `system` and `messages` to your model
 ```
 
 A message that is not the row its `_memory_source` names (no id, an id your log does not hold,
 another text) raises `TurnNotLogged` before any model call, as on the write path.
 
 `ReplyContext.text` goes into the system prompt, beside your own instructions; `.recent` are
-the turns shown before the new message. In that order the reply model gets:
+the turns shown before the new message. `.recent` ends before the message, so the message is
+sent once, after them. In that order the reply model gets:
 
 1. **The memory block** (`(memory)`, between boundary markers, as untrusted data): records,
    story events and archived rows chosen for this message, then a short note a model wrote from
@@ -234,8 +257,8 @@ The keyword index (`ContextSettings.index_keywords=True`): the phrases picked fo
 message are stored as its `keywords`, so later searches find it by them. On a message passed to
 `assemble` this costs no extra call. A user message you store
 without building a context for it (an import, a replay) is indexed by
-`await assembler.index_message(user_id, message)`, after it is stored: one extra `SERVICE` call per
-message. `ContextAssembler(compressor, settings=ContextSettings(index_keywords=False))` stores
+`await assembler.index_message(user_id=user_id, message=message)`, after it is stored: one extra `SERVICE` call per
+message. `ContextAssembler(compressor=compressor, settings=ContextSettings(index_keywords=False))` stores
 nothing and makes `index_message` call no model; new messages are then found by their text
 only.
 
@@ -257,12 +280,14 @@ async def memory_for(user_id, message, hits, recent):
     if profile is None:
         return "", ()
     async with asyncio.timeout(30):          # the library sets no end-to-end deadline
-        result = await profile.synthesize(message, user_id, raw_fragments=hits, recent_fragments=recent)
+        result = await profile.synthesize(question=message, user_id=user_id,
+                                          raw_fragments=hits, recent_fragments=recent)
     return result.context, result.provenance
 ```
 
-- Use `compressor.prepare_context(user_id, context_source, message)` for the recent window
-  and summaries.
+- Use `compressor.prepare_context(user_id=user_id, context_manager=your_context_source,
+  current_message=text)` for the recent window and summaries
+  ([`ContextSource`](REFERENCE.md#contextsource)).
 - Search **only** the authenticated user's log; pass the best hits first in
   [`raw_fragments`](REFERENCE.md#raw_fragments-and-recent_fragments), or leave them out to
   read only the profile.

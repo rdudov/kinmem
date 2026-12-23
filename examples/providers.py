@@ -1,4 +1,4 @@
-"""Live run through the direct provider adapters. Needs `pip install "kinmem[providers]"` and keys.
+"""Live run through the direct provider adapters. Needs `python -m pip install ".[providers]"` and keys.
 
 Set DEEPSEEK_API_KEY and GEMINI_API_KEY (direct route), or OPENROUTER_API_KEY (the same
 models through OpenRouter). Only kinmem.providers.from_env reads them; it also takes model
@@ -57,25 +57,29 @@ async def main():
     with TemporaryDirectory() as folder:
         database = Path(folder) / "chat.sqlite3"
         db, uid = sqlite3.connect(database), "u1"
-        log, profiles = SQLiteConversationLog(db, "demo"), SQLiteProfileStore(db, "demo")
-        first = log.append(uid, "user", "Please call me Sam.", timestamp="2026-05-01")
-        create_profile(profiles, uid, first)
-        stores = QueryMemoryStores(gateway, profiles)
+        log = SQLiteConversationLog(connection=db, assistant_id="demo")
+        profiles = SQLiteProfileStore(connection=db, assistant_id="demo")
+        first = log.append(user_id=uid, role="user", content="Please call me Sam.", timestamp="2026-05-01")
+        create_profile(store=profiles, user_id=uid, first_message=first)
+        stores = QueryMemoryStores(gateway=gateway, store=profiles)
         # A small recent window so this short conversation already has old turns to summarize.
         # The default window keeps 8 to 15 exchanges verbatim.
-        compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=stores,
-                                       window=WindowSettings(min_pairs=4, max_pairs=6))
-        stored = [first, log.append(uid, "assistant", "Nice to meet you, Sam!", timestamp="2026-05-01")]
+        compressor = ContextCompressor(database_manager=log, gateway=gateway, assistant_id=log.assistant_id,
+                                       memory_stores=stores, window=WindowSettings(min_pairs=4, max_pairs=6))
+        stored = [first, log.append(user_id=uid, role="assistant", content="Nice to meet you, Sam!",
+                                    timestamp="2026-05-01")]
         for day, text in enumerate(TURNS, start=2):
-            stored.append(log.append(uid, "user", text, timestamp=f"2026-05-{day:02}"))
-            stored.append(log.append(uid, "assistant", "Thanks for telling me.", timestamp=f"2026-05-{day:02}"))
+            stamp = f"2026-05-{day:02}"
+            stored.append(log.append(user_id=uid, role="user", content=text, timestamp=stamp))
+            stored.append(log.append(user_id=uid, role="assistant", content="Thanks for telling me.",
+                                     timestamp=stamp))
         print("Write: summarize the oldest turns, queue them, update the profile")
-        await compressor.compress_context_background(uid, stored[-2:])   # the last turn
-        summary = log.get_latest_l1_aggregate(uid)
-        records = profiles.load_profile(uid)[0]["records"]
+        await compressor.compress_context_background(user_id=uid, turn=stored[-2:])   # the last turn
+        summary = log.get_latest_l1_aggregate(user_id=uid)
+        records = profiles.load_profile(user_id=uid)[0]["records"]
         print("Summary:", summary and summary["content"])
         print("Profile records:", [f"{r['subject']}: {r['value']}" for r in records])
-        if not summary or len(records) < 2 or log.next_query_memory_batch(uid) is not None:
+        if not summary or len(records) < 2 or log.next_query_memory_batch(user_id=uid) is not None:
             raise SystemExit("The write path did not add a profile record; see the calls above")
         db.close()
 
@@ -83,17 +87,18 @@ async def main():
         question = "What is my cat called?"
         print("Read after reopening the database, from the profile only")
         db = sqlite3.connect(database)
-        log = SQLiteConversationLog(db, "demo")
-        reopened = QueryMemoryStores(gateway, SQLiteProfileStore(db, "demo")).for_user(uid)
-        result = await reopened.synthesize(question, uid)
+        log = SQLiteConversationLog(connection=db, assistant_id="demo")
+        reopened = QueryMemoryStores(gateway=gateway, store=SQLiteProfileStore(connection=db, assistant_id="demo"))
+        reopened = reopened.for_user(user_id=uid)
+        result = await reopened.synthesize(question=question, user_id=uid)
         print(result.context)
-        check(result, "curated", cat_turns, "The saved profile record")
+        check(result=result, kind="curated", sources=cat_turns, what="The saved profile record")
         print("Read with search hits, compacted by the reader model")
         # Kinmem's own search of this user's log with a fixed phrase; ContextAssembler picks phrases with a model.
-        hits = rank_hits(log.search_messages(uid, ["pixel"]), ["pixel"])
-        result = await reopened.synthesize(question, uid, raw_fragments=hits)
+        hits = rank_hits(rows=log.search_messages(user_id=uid, terms=["pixel"]), terms=["pixel"])
+        result = await reopened.synthesize(question=question, user_id=uid, raw_fragments=hits)
         print(result.context)
-        check(result, "compact_citation", {hit["id"] for hit in hits}, "The reader")
+        check(result=result, kind="compact_citation", sources={hit["id"] for hit in hits}, what="The reader")
         db.close()
         failed = [f"{c['purpose']}: {c['outcome']}" for c in CALLS if c["outcome"] != "ok"]
         if failed or {c["model_class"] for c in CALLS} != {SERVICE, WRITER, READER}:

@@ -1,12 +1,14 @@
 """The Python examples of README.md and docs/INTEGRATION.md run as written, on a scripted gateway.
 
 Each fragment is executed in order in one namespace that supplies what the text says the
-reader already has (`connection`, `log`, `gateway`, `store`, ...); the functions the fragments
-define are then called. The figures the write-path docs quote are checked against the code.
+reader already has (`connection`, `log`, `gateway`, `your_model`, ...); the functions the
+fragments define are then called. The figures the write-path docs quote are checked against
+the code, and the README's demo output against the demo.
 """
 
 import ast
 import asyncio
+import importlib
 import inspect
 import json
 import re
@@ -24,14 +26,18 @@ ROOT = Path(__file__).resolve().parents[1]
 USER = "u"
 
 
-def fragments(name):
-    return re.findall(r"```python\n(.*?)```", (ROOT / name).read_text(encoding="utf-8"), re.S)
+def fragments(name, language="python"):
+    return re.findall(rf"```{language}\n(.*?)```", (ROOT / name).read_text(encoding="utf-8"), re.S)
 
 
 async def run(source, namespace, name):
     result = eval(compile(source, name, "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT), namespace)
     if inspect.iscoroutine(result):
         await result
+
+
+async def background_work():
+    await asyncio.gather(*(t for t in asyncio.all_tasks() if t is not asyncio.current_task()))
 
 
 class DocsGateway(StubGateway):
@@ -56,84 +62,155 @@ class DocsGateway(StubGateway):
         return await super().complete(call)
 
 
-def chat(log, exchanges):
+def chat(log, exchanges, user=USER):
     turns = []
     for n in range(exchanges):
         stamp = f"2026-01-{1 + n // 10:02}T10:{n % 60:02}:00"
-        turns.append([log.append(USER, "user", "My name is Ada." if n == 0 else f"Day {n}: an evening walk.",
+        turns.append([log.append(user, "user", "My name is Ada." if n == 0 else f"Day {n}: an evening walk.",
                                  timestamp=stamp),
-                      log.append(USER, "assistant", "Noted.", timestamp=stamp)])
+                      log.append(user, "assistant", "Noted.", timestamp=stamp)])
     return turns
 
 
-async def test_readme_and_integration_fragments_run(capsys):
-    readme, integration = fragments("README.md"), fragments("docs/INTEGRATION.md")
-    assert (len(readme), len(integration)) == (3, 5), "a fragment was added or removed: run it here too"
-    connection = sqlite3.connect(":memory:")
-    log = SQLiteConversationLog(connection, "my-bot")
-    gateway = DocsGateway()
-    turns = chat(log, 40)
-    saved = []
-    ns = {"connection": connection, "log": log, "gateway": gateway, "user_id": USER,
-          "saved_or_none": None, "save": saved.append}
+class YourModel:
+    """The reader's own reply model: records what the README sends it."""
 
-    # README: wiring and after_turn.
-    await run(readme[0], ns, "README#0")
-    compressor, stores = ns["compressor"], ns["stores"]
-    ns["store"] = ns["profile_store"] = SQLiteProfileStore(connection, "my-bot")
+    def __init__(self):
+        self.requests = []
 
-    # INTEGRATION 3: the initial load of a user with a history.
-    await run(integration[0], ns, "INTEGRATION#0")
-    assert ns["profile"] is not None and stores.for_user(USER) is not None
-    assert ns["plan"].model_calls > 0 and saved
-    assert "minutes" in capsys.readouterr().out
+    async def __call__(self, *, system, messages):
+        self.requests.append((system, messages))
+        return "Because of the move to Porto, which fell through in May."
 
-    turns += chat(log, 3)
-    ns["after_turn"](USER, turns[-1])
-    await asyncio.gather(*(t for t in asyncio.all_tasks() if t is not asyncio.current_task()))
-    assert log.next_query_memory_batch(USER) is None
 
-    # README: the reply context.
-    await run(readme[1], ns, "README#1")
-    message = log.append(USER, "user", "When do I walk?", timestamp="2026-01-09T12:00:00")
-    text, recent = await ns["reply_context"](USER, message)
-    assert "(memory)" in text and "evening" in text and recent
+async def test_readme_fragments_run_in_order(tmp_path, monkeypatch):
+    readme = fragments("README.md")
+    assert len(readme) == 4, "a fragment was added or removed: run it here too"
+    monkeypatch.chdir(tmp_path)                      # "Set up" opens chat.sqlite3 in the current directory
+    gateway, your_model = DocsGateway(), YourModel()
+    ns = {"gateway": gateway, "your_model": your_model, "YOUR_INSTRUCTIONS": "You are a helpful assistant."}
+    # readme[0] builds a real gateway; test_readme_provider_fragment_builds_a_gateway runs it.
+    await run(readme[1], ns, "README#1")             # Set up
+    log, profiles = ns["log"], ns["profiles"]
+    await run(readme[2], ns, "README#2")             # Start memory for a user
+    assert profiles.load_profile("u1")[0]["records"][0]["value"] == "Hi, I'm Sam."
+    earlier = chat(log, 40, user="u1")               # a conversation longer than the recent window
+
+    await run(readme[3], ns, "README#3")             # Answer a message
+    message, context, reply = ns["message"], ns["context"], ns["reply"]
+    (system, messages), = your_model.requests
+    assert system.endswith(context.text) and "(memory)" in context.text
+    assert "Hi, I'm Sam." in context.text and "evening" in context.text
+    # The new message is sent once, last; before it only the recent window, not the whole history.
+    assert messages[-1] == {"role": "user", "content": message["content"]}
+    assert [m["content"] for m in messages].count(message["content"]) == 1
+    assert len(messages) == len(context.recent) + 1 <= 2 * 15 + 1 < 2 * len(earlier)
+    assert (reply["role"], reply["content"]) == ("assistant", "Because of the move to Porto, which fell through in May.")
+
+    await background_work()                          # the write the fragment scheduled
+    assert log.get_latest_l1_aggregate("u1") is not None
+    assert "memory_profile_update" in {call.purpose for call in gateway.calls}
+    assert log.next_query_memory_batch("u1") is None
+
+
+async def test_readme_demo_output_is_what_the_demo_prints(capsys, monkeypatch):
+    """README "Install and try it" shows the end of examples/sqlite_chat.py's output; `…` elides."""
+    shown, = fragments("README.md", language="text")
+    monkeypatch.syspath_prepend(str(ROOT / "examples"))
+    await importlib.import_module("sqlite_chat").main()
+    printed = capsys.readouterr().out.splitlines()
+    for line in shown.splitlines():
+        if line.endswith("…"):
+            assert any(p.startswith(line[:-1].rstrip()) for p in printed), line
+        else:
+            assert line in printed, line
 
 
 async def test_readme_provider_fragment_builds_a_gateway(monkeypatch):
-    """README "With real models": no request is sent, the gateway is only built."""
+    """README "Connect your models": no request is sent, the gateway is only built."""
     pytest.importorskip("aiohttp")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "test")
     monkeypatch.setenv("GEMINI_API_KEY", "test")
     ns = {}
-    await run(fragments("README.md")[2], ns, "README#2")
+    await run(fragments("README.md")[0], ns, "README#0")
     assert ns["gateway"] is not None
 
 
-async def test_integration_new_user_binding_and_own_context():
+async def test_integration_fragments_run_in_order(capsys):
     integration = fragments("docs/INTEGRATION.md")
+    assert len(integration) == 6, "a fragment was added or removed: run it here too"
     connection = sqlite3.connect(":memory:")
     log = SQLiteConversationLog(connection, "my-bot")
-    store = SQLiteProfileStore(connection, "my-bot")
-    events = []
-    message = log.append("u2", "user", "Please call me Sam.", timestamp="2026-04-01T09:00:00")
-    ns = {"log": log, "gateway": DocsGateway(), "store": store, "profile_store": store, "user_id": "u2",
-          "message": message, "report_event": lambda *a, **k: events.append(a),
-          "QueryMemoryStores": __import__("kinmem").QueryMemoryStores, "ContextCompressor": ContextCompressor}
+    events, kept, your_model = [], [], YourModel()
+    ns = {"connection": connection, "log": log, "gateway": DocsGateway(), "report_event": lambda *a, **k: events.append(a),
+          "saved_progress": None, "keep_progress": kept.append, "YOUR_INSTRUCTIONS": "Be brief."}
+    chat(log, 40, user="u1")
 
-    await run(integration[1], ns, "INTEGRATION#1")       # create_profile for a new user
-    await run(integration[2], ns, "INTEGRATION#2")       # bind users
-    assert ns["stores"].for_user("u2") is not None
+    await run(integration[0], ns, "INTEGRATION#0")       # 4. bind users
+    stores = ns["stores"]
+    await run(integration[1], ns, "INTEGRATION#1")       # 5. the initial load of a user with a history
+    assert ns["profile"] is not None and stores.for_user("u1") is not None
+    assert ns["plan"].model_calls > 0 and kept
+    assert "minutes" in capsys.readouterr().out
+    await run(integration[2], ns, "INTEGRATION#2")       # 5. create_profile for a new user
+    assert stores.for_user("u2") is not None
 
-    await run(integration[3], ns, "INTEGRATION#3")       # ContextAssembler with ContextSettings
-    text, recent = await ns["reply"]("u2", log.append("u2", "user", "What is my name?",
-                                                      timestamp="2026-04-02T09:00:00"))
-    assert "Please call me Sam." in text
+    await run(integration[4], ns, "INTEGRATION#4")       # 7. the reply context
+    message, system, messages = await ns["reply_prompt"]("u2", "What is my name?")
+    assert "Please call me Sam." in system
+    assert messages[-1] == {"role": "user", "content": "What is my name?"}
+    assert [m["content"] for m in messages].count("What is my name?") == 1
 
-    await run(integration[4], ns, "INTEGRATION#4")       # advanced: synthesize with own hits
+    ns.update(user_id="u2", message=message, reply_text="Sam.")
+    await run(integration[3], ns, "INTEGRATION#3")       # 6. write after the turn
+    await background_work()
+    assert ns["reply"]["content"] == "Sam." and log.next_query_memory_batch("u2") is None
+
+    await run(integration[5], ns, "INTEGRATION#5")       # 7. advanced: synthesize with own hits
     context, provenance = await ns["memory_for"]("u2", "What is my name?", [], [])
     assert "Please call me Sam." in context and provenance
     assert await ns["memory_for"]("nobody", "hi", [], []) == ("", ())
+
+
+async def test_providers_example_runs_offline(monkeypatch, capsys):
+    """examples/providers.py makes the calls it promises, here on scripted replies instead of the network."""
+    pytest.importorskip("aiohttp")
+    from kinmem import READER, SERVICE, WRITER
+
+    monkeypatch.syspath_prepend(str(ROOT / "examples"))
+    example = importlib.import_module("providers")
+    classes = {"context_compression_l1": WRITER, "memory_profile_update": WRITER,
+               "memory_query_select": SERVICE, "memory_raw_compact": READER}
+
+    class Offline:
+        def __init__(self, events):
+            self.events = events
+
+        async def complete(self, call):
+            data = None if call.purpose == "context_compression_l1" else json.loads(call.prompt)
+            if call.purpose == "context_compression_l1":
+                content = "[2026-05-03] The user adopted a grey cat named Pixel."
+            elif call.purpose == "memory_profile_update":
+                source = next(m for m in data["new_messages"] if "Pixel" in m["text"] and m["evidence"])
+                content = json.dumps({"edits": [{"action": "add_record", "subject": "Pixel", "field": "Cat",
+                                                 "text": "The user's grey cat is called Pixel.",
+                                                 "sources": [source["id"]]}]})
+            elif call.purpose == "memory_query_select":
+                content = json.dumps({"record_ids": [r["id"] for r in data["memory_store"]["records"]
+                                                     if r["id"] not in data["memory_store"]["fixed_core_ids"]],
+                                      "histories": []})
+            else:
+                best = next(r for r in data["conversation_history"] if r.get("match_rank") == 1)
+                content = f"The cat is called Pixel ({best['id']})."
+            self.events("kinmem.providers", "call", purpose=call.purpose, model_class=classes[call.purpose],
+                        provider="offline", model="scripted", reasoning="none", max_tokens=call.max_tokens,
+                        outcome="ok", finish_reason="stop", latency_ms=0, usage={})
+            return ModelReply(content)
+
+    monkeypatch.setattr(example, "from_env", lambda *, events: Offline(events))
+    await example.main()
+    out = capsys.readouterr().out
+    assert "Pixel" in out and {c["purpose"] for c in example.CALLS} == set(classes)
 
 
 # -- figures quoted in README.md, docs/MECHANISM.md and docs/INTEGRATION.md -----------------------
@@ -230,8 +307,10 @@ def test_links_into_the_repository_resolve():
     assert not broken, "\n".join(broken)
 
 
-# The read and write calls take one stored message or turn; the conversation comes from the log.
-CALL_ARGS = {"assemble": 2, "window": 2, "index_message": 2, "compress_context_background": 2}
+# The read and write calls take the user and one stored message or turn, by name; the conversation comes
+# from the log.
+CALL_ARGS = {"assemble": {"user_id", "message"}, "window": {"user_id", "message"},
+             "index_message": {"user_id", "message"}, "compress_context_background": {"user_id", "turn"}}
 
 
 def test_documented_calls_pass_no_conversation():
@@ -242,7 +321,10 @@ def test_documented_calls_pass_no_conversation():
         for node in ast.walk(ast.parse(code)):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in CALL_ARGS:
                 seen.add(node.func.attr)
-                if len(node.args) != CALL_ARGS[node.func.attr] or node.keywords:
+                named = {keyword.arg: keyword.value for keyword in node.keywords}
+                turn = named.get("turn")
+                if node.args or set(named) != CALL_ARGS[node.func.attr] or (
+                        isinstance(turn, ast.List) and len(turn.elts) != 2):
                     wrong.append(f"{name}:{node.lineno}: {ast.unparse(node)}")
     assert not wrong, "\n".join(wrong)
     assert {"assemble", "compress_context_background"} <= seen
