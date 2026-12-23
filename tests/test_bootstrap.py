@@ -6,6 +6,7 @@ from collections import Counter
 import pytest
 
 from kinmem import BootstrapSettings, ContextCompressor, ModelReply, ProfileBootstrap, QueryMemoryStores
+from kinmem.bootstrap import REPLY_SHAPES
 
 from conftest import chat_log
 
@@ -21,7 +22,7 @@ class StubGateway:
     """Scripted SERVICE replies built from the request; records every request."""
 
     def __init__(self, crash_on_discovery=None, unusable=None, empty_discovery=None,
-                 bad_reply="Sorry, the answer was cut off: {\"facts\": ["):
+                 bad_reply="Sorry, the answer was cut off: {\"facts\": [", mutate=None):
         self.calls = []
         self.crash_on_discovery = crash_on_discovery
         # (purpose, n): every reply to the n-th distinct request of that purpose is not JSON.
@@ -29,10 +30,26 @@ class StubGateway:
         self.empty_discovery = empty_discovery     # n: the n-th discovery request finds nothing
         self.bad_reply = bad_reply                 # the text of an unusable reply
         self.requests = {}
+        # (purpose, n, change): every reply to the n-th distinct request of that purpose is changed.
+        self.mutate = mutate
+        self.answers = {}
 
     async def complete(self, call):
+        reply = await self.reply(call)
+        if self.mutate and self.mutate[:2] == (call.purpose, self.requests[call.purpose].index(call.prompt) + 1):
+            payload = json.loads(reply.content)
+            self.mutate[2](payload)
+            reply = ModelReply(json.dumps(payload))
+        self.answers[(call.purpose, call.prompt)] = reply.content
+        return reply
+
+    def answer(self, purpose, prompt):
+        return self.answers[(purpose, prompt)]
+
+    async def reply(self, call):
         self.calls.append(call)
         if call.purpose == "context_compression_l1":
+            self.requests.setdefault(call.purpose, []).append(call.prompt)
             return ModelReply("[2026-01-01] summary")
         seen = self.requests.setdefault(call.purpose, [])
         if call.prompt not in seen:
@@ -322,3 +339,130 @@ async def test_the_load_reads_summarized_and_unsummarized_messages_alike():
     await bootstrap.run(USER)                       # summarizes the backlog
     assert bootstrap._user_messages(USER) == before
     assert [m["id"] for m in before] == [f"db:{2 * n + 1}" for n in range(250)] + ["db:501"]
+
+
+# KM2080-R3: one case for every required field of every item of every step in REPLY_SHAPES, and
+# for every optional one given with the wrong type: the field left out, null, of the wrong type,
+# and for a list, with an element of the wrong type. Each change is made to the first item of
+# the step's first request, the one that carries the first message of the history.
+def _wrong_type(kind):
+    return "db:1" if isinstance(kind, list) else {"text": "x"}
+
+
+def _shape_cases():
+    for purpose, lists in REPLY_SHAPES.items():
+        for key, shape in lists.items():
+            for name, kind in shape.required.items():
+                yield purpose, key, name, "left out", None
+                yield purpose, key, name, "null", None
+                yield purpose, key, name, "wrong type", _wrong_type(kind)
+                if isinstance(kind, list):
+                    yield purpose, key, name, "wrong element", [{"text": "x"}]
+            for name, kind in shape.optional.items():
+                yield purpose, key, name, "wrong type", _wrong_type(kind)
+                if isinstance(kind, list):
+                    yield purpose, key, name, "wrong element", [{"text": "x"}]
+
+
+SHAPE_CASES = list(_shape_cases())
+
+
+def _break(key, name, how, value):
+    def change(payload):
+        item = payload[key][0]
+        if how == "left out":
+            del item[name]
+        else:
+            item[name] = value
+    return change
+
+
+def test_every_required_field_of_every_step_has_a_case():
+    required = {(p, k, n) for p, lists in REPLY_SHAPES.items() for k, s in lists.items() for n in s.required}
+    assert {(p, k, n) for p, k, n, how, _ in SHAPE_CASES if how == "null"} == required
+    assert {"source_ids", "facts", "topics"} <= {n for _p, _k, n in required}
+
+
+async def _clean_load(exchanges=20):
+    gateway = StubGateway()
+    log, _stores, compressor = setup(gateway)
+    history(log, exchanges)
+    saved = {}
+    profile = await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS,
+                                     save_progress=lambda p: saved.update(json.loads(json.dumps(p)))).run(USER)
+    assert profile is not None and any(r["source_ids"] == ["db:1"] for r in profile["records"])
+    assert profile["tracks"]
+    return profile, saved, gateway
+
+
+@pytest.mark.parametrize("purpose, key, name, how, value", SHAPE_CASES,
+                         ids=[f"{p[16:]}-{k}.{n}-{h}" for p, k, n, h, _ in SHAPE_CASES])
+async def test_a_fresh_reply_missing_a_required_field_is_asked_again_and_never_kept(purpose, key, name, how,
+                                                                                     value):
+    expected, _saved, _gateway = await _clean_load()
+    gateway = StubGateway(mutate=(purpose, 1, _break(key, name, how, value)))
+    log, _stores, compressor = setup(gateway)
+    history(log, 20)
+    saved = {}
+    with pytest.raises(RuntimeError, match=purpose):
+        await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS,
+                               save_progress=lambda p: saved.update(json.loads(json.dumps(p)))).run(USER)
+    assert log.profiles.load_profile(USER) is None
+    first = gateway.requests[purpose][0]
+    assert sum(c.purpose == purpose and c.prompt == first for c in gateway.calls) == 2
+    kept = list(saved.get("replies", {}).values())
+    assert all(reply != json.loads(gateway.answer(purpose, first)) for reply in kept)
+    received = {(c.purpose, c.prompt) for c in gateway.calls if c.purpose.startswith("memory_backfill")}
+
+    first_run, gateway.calls, gateway.mutate = received, [], None
+    profile = await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS, progress=saved).run(USER)
+    assert profile == expected and log.profiles.load_profile(USER)[0] == profile
+    again = {(c.purpose, c.prompt) for c in gateway.calls}
+    assert again & first_run == {(purpose, first)}            # only the unusable request is sent again
+    assert len(kept) == len(first_run) - 1                    # every other reply was kept
+
+
+@pytest.mark.parametrize("purpose, key, name, how, value", SHAPE_CASES,
+                         ids=[f"{p[16:]}-{k}.{n}-{h}" for p, k, n, h, _ in SHAPE_CASES])
+async def test_a_saved_reply_missing_a_required_field_is_asked_again(purpose, key, name, how, value):
+    expected, saved, clean = await _clean_load()
+    first = clean.requests[purpose][0]
+    # The saved reply to that request (a progress from before the check, or edited by hand).
+    reply = next(r for r in saved["replies"].values() if r == json.loads(clean.answer(purpose, first)))
+    _break(key, name, how, value)(reply)
+
+    gateway = StubGateway()
+    log, _stores, compressor = setup(gateway)
+    history(log, 20)
+    profile = await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS, progress=saved).run(USER)
+    assert profile == expected
+    asked = [(c.purpose, c.prompt) for c in gateway.calls if c.purpose.startswith("memory_backfill")]
+    assert asked == [(purpose, first)]
+
+
+@pytest.mark.parametrize("change", [
+    lambda p: p.update(facts=[], events=[]) if "facts" in p else None,
+    lambda p: [track.pop("aliases") for track in p.get("tracks", [])],
+    lambda p: [track.update(aliases=None) for track in p.get("tracks", [])],
+    lambda p: [item.update(source_ids=[]) for item in p.get("events", [])],
+], ids=["empty lists", "aliases left out", "aliases null", "an event without sources"])
+async def test_explicitly_empty_and_optional_fields_are_a_usable_reply(change):
+    gateway = StubGateway()
+    complete = gateway.complete
+
+    async def changed(call):
+        reply = await complete(call)
+        if not call.purpose.startswith("memory_backfill") or (
+                call.purpose == "memory_backfill_discovery" and json.loads(call.prompt)["messages"][0]["id"] == "db:1"):
+            return reply                                      # the first message keeps its fact
+        payload = json.loads(reply.content)
+        change(payload)
+        return ModelReply(json.dumps(payload))
+
+    gateway.complete = changed
+    log, _stores, compressor = setup(gateway)
+    history(log)
+    profile = await ProfileBootstrap(compressor, log.profiles, settings=SETTINGS).run(USER)
+    assert profile is not None and any(r["source_ids"] == ["db:1"] for r in profile["records"])
+    assert not [c for c in gateway.calls if c.purpose.startswith("memory_backfill")
+                and sum(d.prompt == c.prompt for d in gateway.calls) > 1]     # nothing asked twice

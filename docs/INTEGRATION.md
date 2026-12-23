@@ -97,7 +97,8 @@ run (an exception, or `RuntimeError` when a reply stayed unusable after one retr
 profile and continues where it stopped: summaries stay stored, and pass the `progress` your
 `save_progress` last saved so no received reply is requested again. The profile is stored only
 when every user message of the history, file attachments aside, is covered by a usable reply
-of every step; a reply of the wrong shape is asked again and never kept.
+of every step; a reply of the wrong shape (a required field of an item missing or null
+included) is asked again and never kept.
 
 **A new user**, or one who should start empty: store a first profile yourself, for example
 from a short introduction the user confirmed (see `create_profile` in

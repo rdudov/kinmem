@@ -39,12 +39,14 @@ could miss the profile by, and how each is closed:
   `[attachment omitted]`, the text around it stays; a message of file blocks only, an empty one
   and a `memory_context_only` one have nothing of the user's to learn from;
 - batching: every selected message is in exactly one discovery batch, a long one alone;
-- replies: a reply is usable when it is one JSON object of the step's shape: discovery
-  `{"facts": [...], "events": [...]}`, merging `{"records": [...]}`, stories `{"tracks": [...]}`,
-  every item an object and its `source_ids`, `facts`, `topics` and `aliases`, where given,
-  lists (`topics` of strings). Explicitly empty lists are a valid reply (nothing substantial).
-  Any other reply is asked once more; if that one is unusable too, the run stops with
-  RuntimeError and stores no profile;
+- replies: a reply is usable when it is one JSON object of its step's shape, described once in
+  `REPLY_SHAPES` and checked by `check_reply`: discovery `{"facts": [...], "events": [...]}`,
+  merging `{"records": [...]}`, stories `{"tracks": [...]}`, every item an object with each
+  required field given, not null and of its type: a fact's `section`, `value`, `date` and
+  `source_ids` (strings), an event's `topic`, `event`, `date` and `source_ids`, a record's
+  `value` and `facts` (numbers), a story's `topics` (strings); `aliases`, when given, a list.
+  Explicitly empty lists are a valid reply (nothing substantial). Any other reply is asked
+  once more; if that one is unusable too, the run stops with RuntimeError and stores no profile;
 - progress: only usable replies are kept, and a kept reply is checked again when it is reused
   (one saved by an older version may not be); an unusable one is asked anew;
 - retries and failures: a failed or unusable request leaves the replies received before it
@@ -85,7 +87,7 @@ import logging
 import math
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from .contracts import SERVICE, ModelCall
@@ -192,31 +194,57 @@ def parse_json_object(text: str) -> dict:
     return value
 
 
-def _items(payload: dict, key: str, lists: tuple[str, ...]) -> None:
-    items = payload.get(key)
-    if not isinstance(items, list):
-        raise ValueError(f"no {key} list")
-    for item in items:
-        if not isinstance(item, dict):
-            raise ValueError(f"an item of {key} is not an object")
-        for field in lists:
-            if item.get(field) is not None and not isinstance(item[field], list):
-                raise ValueError(f"{field} of an item of {key} is not a list")
+# A scalar the load turns into text: a model may write a number (an age, a year) where a string is asked for.
+TEXT = (str, int, float)
 
 
-def check_discovery(payload: dict) -> None:
-    _items(payload, "facts", ("source_ids",))
-    _items(payload, "events", ("source_ids",))
+@dataclass(frozen=True)
+class ItemShape:
+    """The fields of one item of a reply list: `required` must be given and not null, `optional`
+    ones (which have a default) may be left out or null. A type is a class or tuple of classes, or
+    `[type]` for a list of that type; a list may be empty."""
+
+    required: dict
+    optional: dict = field(default_factory=dict)
 
 
-def check_records(payload: dict) -> None:
-    _items(payload, "records", ("facts",))
+# The one description of a usable reply of each step: its lists (each may be empty: nothing
+# substantial) and the shape of their items. A required field is what the step cannot use an item
+# without: the item's text, date and the ids or numbers that tie it to the step's input.
+REPLY_SHAPES: dict[str, dict[str, ItemShape]] = {
+    "memory_backfill_discovery": {
+        "facts": ItemShape({"section": str, "value": TEXT, "date": str, "source_ids": [str]}),
+        "events": ItemShape({"topic": TEXT, "event": TEXT, "date": str, "source_ids": [str]}),
+    },
+    "memory_backfill_records": {"records": ItemShape({"value": TEXT, "facts": [int]})},
+    "memory_backfill_tracks": {"tracks": ItemShape({"topics": [str]}, {"aliases": [TEXT]})},
+}
 
 
-def check_tracks(payload: dict) -> None:
-    _items(payload, "tracks", ("topics", "aliases"))
-    if any(not isinstance(topic, str) for track in payload["tracks"] for topic in track.get("topics") or []):
-        raise ValueError("a topic of a track is not a string")
+def _fits(value, kind) -> bool:
+    if isinstance(kind, list):
+        return isinstance(value, list) and all(_fits(element, kind[0]) for element in value)
+    kinds = kind if isinstance(kind, tuple) else (kind,)
+    return isinstance(value, kinds) and (bool in kinds or not isinstance(value, bool))
+
+
+def check_reply(purpose: str, payload: dict) -> None:
+    """Raise ValueError unless `payload` is a usable reply of step `purpose` (see REPLY_SHAPES)."""
+    for key, shape in REPLY_SHAPES[purpose].items():
+        items = payload.get(key)
+        if not isinstance(items, list):
+            raise ValueError(f"no {key} list")
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError(f"an item of {key} is not an object")
+            for name, kind in shape.required.items():
+                if item.get(name) is None:
+                    raise ValueError(f"an item of {key} has no {name}")
+                if not _fits(item[name], kind):
+                    raise ValueError(f"{name} of an item of {key} has the wrong type")
+            for name, kind in shape.optional.items():
+                if item.get(name) is not None and not _fits(item[name], kind):
+                    raise ValueError(f"{name} of an item of {key} has the wrong type")
 
 
 def batch_messages(messages: list[dict], batch_chars: int) -> list[list[dict]]:
@@ -244,14 +272,13 @@ class _Seeder:
         self.progress, self.save_progress = progress, save_progress
         self.calls = 0
 
-    async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int,
-                  check: Callable[[dict], None]) -> dict:
-        """The usable reply to this request; `check` raises ValueError for a reply of the wrong shape."""
+    async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int) -> dict:
+        """The usable reply to this request (`check_reply`), received now or saved by an earlier run."""
         # A reply already received for exactly this request (an earlier, interrupted run) is reused.
         key = hashlib.sha256(json.dumps([purpose, system_prompt, prompt, max_tokens]).encode()).hexdigest()
         if key in self.replies:
             try:
-                check(self.replies[key])
+                check_reply(purpose, self.replies[key])
                 return self.replies[key]
             except ValueError as exc:
                 logger.warning("unusable saved reply (%s): %s; asking again", purpose, exc)
@@ -263,7 +290,7 @@ class _Seeder:
                 max_tokens=max_tokens, temperature=0.0, user_id=self.user_id))
             try:
                 payload = parse_json_object(reply.content)
-                check(payload)
+                check_reply(purpose, payload)
             except (ValueError, json.JSONDecodeError) as exc:
                 logger.warning("unusable reply (%s, attempt %s): %s", purpose, attempt, exc)
                 continue
@@ -290,8 +317,7 @@ class _Seeder:
             allowed = {message["id"] for message in batch}
             async with semaphore:
                 payload = await self.ask(json.dumps({"messages": batch}, ensure_ascii=False), DISCOVERY_PROMPT,
-                                         "memory_backfill_discovery", self.settings.discovery_max_tokens,
-                                         check_discovery)
+                                         "memory_backfill_discovery", self.settings.discovery_max_tokens)
             facts.extend(self._facts(payload.get("facts"), allowed))
             events.extend(self._events(payload.get("events"), allowed))
 
@@ -355,7 +381,7 @@ class _Seeder:
                 payload = await self.ask(json.dumps({"section": section, "facts": [
                     {"n": n, "subject": f["subject"], "field": f["field"], "value": f["value"],
                      "status": f["status"], "date": f["dates"][0]} for n, f in enumerate(chunk)]},
-                    ensure_ascii=False), RECORDS_PROMPT, "memory_backfill_records", 4_000, check_records)
+                    ensure_ascii=False), RECORDS_PROMPT, "memory_backfill_records", 4_000)
                 for item in payload.get("records") or []:
                     if not isinstance(item, dict):
                         continue
@@ -385,8 +411,7 @@ class _Seeder:
         ordered = sorted(topics, key=lambda topic: (-len(topics[topic]), topic))
         payload = await self.ask(json.dumps({"topics": [{"topic": t, "events": len(topics[t])} for t in ordered]},
                                             ensure_ascii=False),
-                                 tracks_prompt(self.settings.max_tracks), "memory_backfill_tracks", 4_000,
-                                 check_tracks)
+                                 tracks_prompt(self.settings.max_tracks), "memory_backfill_tracks", 4_000)
         tracks, used = [], set()
         for item in payload.get("tracks") or []:
             if not isinstance(item, dict):

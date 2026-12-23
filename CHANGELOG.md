@@ -26,7 +26,8 @@ every breaking change is listed here.
   continues without repeating a request. A step whose reply stays unusable after one retry
   stops the load with `RuntimeError` and stores no profile (the benchmark seed skipped it). `create_profile` is documented as storing only the
   given JSON. The profile is stored only when every user message is covered by a usable reply
-  of every step: a reply of the wrong shape for its step (`{}` too) is asked again and never
+  of every step: a reply of the wrong shape for its step (`{}`, or an item whose required field,
+  such as `source_ids`, `facts` or `topics`, is missing or null; `bootstrap.REPLY_SHAPES`) is asked again and never
   kept in `progress`, a kept one is checked again when reused, and the history is read whole
   through the summaries, so a message with a file attachment keeps its text
   (`kinmem.text.authored_text`, shared with the profile writer).
