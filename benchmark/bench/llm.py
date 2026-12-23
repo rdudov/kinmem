@@ -2,8 +2,9 @@
 
 Roles (config [roles.<name>]): cheap, writer, raw_compact, compaction, answer, judge, judge2.
 Each role names a backend (openai | anthropic | gemini | stub), a model and optional limits.
-Every call, cached or not, is written to the `usage` table of the run database
-with the tags currently set by `tags(...)` (system, phase, user, qid).
+Every call is written to the `usage` table of the run database with the tags currently set by
+`tags(...)` (system, phase, user, qid): a cache hit when it is served, a request to a provider
+before it is sent, so the log and the `max_calls` budget never miss a request that was made.
 """
 
 from __future__ import annotations
@@ -213,6 +214,12 @@ CREATE TABLE IF NOT EXISTS usage (id INTEGER PRIMARY KEY, ts REAL, role TEXT, mo
 """
 
 
+#: Error text of a row whose request was sent but whose outcome never reached the log: the process
+#: was stopped (a budget abort cancelling its siblings, a crash, a signal) between the send and the
+#: reply. The request was made and paid for, so it counts against the budget like any other.
+IN_FLIGHT = "sent: the process ended before the outcome was recorded"
+
+
 def migrate_usage(db: sqlite3.Connection) -> None:
     """Add `superseded` to a usage table written before this column existed."""
     db.executescript(USAGE_SCHEMA)
@@ -255,8 +262,9 @@ class LLMClient:
         if usage_db:
             self.usage = sqlite3.connect(str(usage_db), check_same_thread=False, timeout=60)
             migrate_usage(self.usage)
-            # Every request that actually left the machine counts against the role's budget, including
-            # the ones a later attempt superseded: the provider charged for them either way.
+            # Every request that actually left the machine counts against the role's budget: the ones
+            # a later attempt superseded and the ones a stop left without an outcome alike, because
+            # the provider charged for them either way.
             for role, n in self.usage.execute(
                     "SELECT role, COUNT(*) FROM usage WHERE cached=0 GROUP BY role"):
                 self.real_calls[role] = n
@@ -279,9 +287,36 @@ class LLMClient:
             payload.append(TAGS.get().get("purpose", ""))  # stub output depends on purpose
         return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
-    def _log(self, role, model, cached, ok, tin, tout, latency, error=None) -> int | None:
+    def _reserve(self, role: str, model: str) -> int | None:
+        """Spend one call of `role` and write its `usage` row, before the request leaves the machine.
+
+        Budget check, in-process counter and the row are one step with no `await` between them, so
+        a request that reached the provider is always on record: whatever ends the process next -
+        a budget stop that cancels its siblings, a crash, a signal - the row is already committed
+        and a resumed run counts it. The row carries no outcome yet (`ok=0`, `IN_FLIGHT`);
+        `_settle` writes the outcome into this same row, so one sent request is one row.
+        """
+        self._check_budget(role)
+        self.real_calls[role] = self.real_calls.get(role, 0) + 1
         counter = COUNTER.get()
         if counter is not None:
+            counter[role] = counter.get(role, 0) + 1
+        return self._log(role, model, False, False, 0, 0, 0.0, IN_FLIGHT, count=False)
+
+    def _settle(self, call_id: int | None, model, ok, tin, tout, latency, error=None) -> int | None:
+        """Write the outcome of a reserved request into its own row."""
+        if self.usage is None or call_id is None:
+            return call_id
+        self.usage.execute(
+            "UPDATE usage SET ts=?, model=?, ok=?, input_tokens=?, output_tokens=?, latency_ms=?,"
+            " error=? WHERE id=?",
+            (time.time(), model, int(ok), tin, tout, latency, error, call_id))
+        self.usage.commit()
+        return call_id
+
+    def _log(self, role, model, cached, ok, tin, tout, latency, error=None, count=True) -> int | None:
+        counter = COUNTER.get()
+        if counter is not None and count:
             counter[role] = counter.get(role, 0) + 1
             if cached:  # a cache hit costs nothing and takes no time: latency rows with it are excluded
                 counter["cached"] = counter.get("cached", 0) + 1
@@ -326,15 +361,15 @@ class LLMClient:
         quota_waited = 0.0
         async with self.sem:
             attempt = -1
+            call_id = None
             while attempt < self.retries:
                 attempt += 1
                 # Every attempt is a request of its own: it is charged for, it leaves one
-                # `cached=0` row behind, and so it is checked against the role's budget and counted
-                # here, at the send boundary, rather than once per `complete` call. Counting the
-                # first attempt only let a retried reply spend past `max_calls` and left the
-                # in-process counter below what reopening the usage log restores.
-                self._check_budget(role)
-                self.real_calls[role] = self.real_calls.get(role, 0) + 1
+                # `cached=0` row behind, and so it is checked against the role's budget, counted
+                # and written here, at the send boundary, rather than once per `complete` call.
+                # Counting the first attempt only let a retried reply spend past `max_calls`;
+                # recording the request only once it came back lost the ones a stop interrupted.
+                call_id = self._reserve(role, backend.model)
                 started = time.monotonic()
                 try:
                     raw = {}
@@ -358,8 +393,8 @@ class LLMClient:
                             f"tokens); raise max_tokens for this role instead of keeping a cut-off reply")
                     else:
                         break
-                    self._log(role, result[1], False, False, result[2], result[3], latency,
-                              repr(last_error)[:500])
+                    self._settle(call_id, result[1], False, result[2], result[3], latency,
+                                 repr(last_error)[:500])
                     result = None
                     if prod_like:
                         break  # one sample per attempt, as in production
@@ -380,14 +415,14 @@ class LLMClient:
                         logging.getLogger("bench").warning(
                             "role %s: provider quota exhausted (%s); waiting %.0f s, %.0f s so far",
                             role, status, wait, quota_waited)
-                        self._log(role, backend.model, False, False, 0, 0, 0,
-                                  f"quota wait {wait:.0f}s: {str(exc)[:200]}")
+                        self._settle(call_id, backend.model, False, 0, 0, latency,
+                                     f"quota wait {wait:.0f}s: {str(exc)[:200]}")
                         attempt -= 1
                         await asyncio.sleep(wait)
                         continue
-                    # The request left the machine and failed there: it gets its own row, like every
-                    # other attempt, so the log carries one `cached=0` row per counted request.
-                    self._log(role, backend.model, False, False, 0, 0, latency, repr(exc)[:500])
+                    # The request left the machine and failed there: its own row, reserved before
+                    # the send, takes the error, so the log carries one row per counted request.
+                    self._settle(call_id, backend.model, False, 0, 0, latency, repr(exc)[:500])
                     if status is not None and status < 500 and status not in (408, 409, 429):
                         break  # a client error does not improve on retry
                     if attempt < self.retries:
@@ -395,20 +430,14 @@ class LLMClient:
         if result is None:
             trace["error"] = repr(last_error)[:500]
             raise LLMError(f"role {role}: {last_error!r}")
-        text, model, tin, tout, cut_off = result
-        # an empty or cut-off completion is a failure: caching it would freeze the damage into every rerun
-        if not (text or "").strip():
-            self._log(role, model, False, False, tin, tout, latency, "empty completion")
-            raise LLMError(f"role {role}: empty completion")
-        if cut_off:
-            self._log(role, model, False, False, tin, tout, latency, "truncated at the token limit")
-            raise LLMError(f"role {role}: the provider stopped at the token limit ({tout} tokens); "
-                           f"raise max_tokens for this role instead of keeping a cut-off reply")
+        # `result` survives the loop only on a usable reply: an empty or cut-off completion is a
+        # failure of its attempt, settled on its own row inside the loop and never cached.
+        text, model, tin, tout, _cut_off = result
         if not prod_like:
             self.cache.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?,?,?)",
                                (key, text, model, tin, tout, latency, time.time()))
             self.cache.commit()
-        call_id = self._log(role, model, False, True, tin, tout, latency)
+        self._settle(call_id, model, True, tin, tout, latency)
         return Completion(text, model, tin, tout, latency, False, call_id)
 
 

@@ -49,10 +49,11 @@ every breaking change is listed here.
 - Profiles live in a database instead of files. The host implements the new
   `ProfileStore` protocol (load a profile with its version, save it only if the
   version is unchanged, read archived topics), addressed by assistant and user ID.
-  A version is never given to the same user twice, also after the profile is deleted
-  and created again, so a running handle reads the new profile and a write prepared on
-  the old one is refused; `SQLiteProfileStore` meets that by starting each profile at a
-  random 62-bit version, which repeats an earlier one only with negligible probability. `SQLiteProfileStore` is a reference on the standard library's `sqlite3` and needs
+  A write prepared on an old version is refused, so a running handle never overwrites a
+  profile that moved on. `SQLiteProfileStore` starts each profile at a random 62-bit
+  version, so a profile deleted and created again practically never restarts at a version
+  a running handle still holds: the draw makes a repeat negligibly unlikely rather than
+  impossible. `SQLiteProfileStore` is a reference on the standard library's `sqlite3` and needs
   SQLite 3.26 or later. The file backend is gone: profile and archive files, lock
   files, `fcntl`, atomic file replacement and the path registry with its file
   identity checks. Kinmem no longer needs a POSIX filesystem.

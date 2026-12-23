@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from bench import judge as judging
@@ -243,3 +244,136 @@ def test_a_re_sampled_reply_within_the_budget_is_counted_as_its_own_request(tmp_
     assert uncached_rows(client) == [(0, 23, 8), (1, 23, 8)], "one row per request, failure included"
     client.usage.close()
     assert restored_calls(tmp_path) == 2
+
+
+# KM2051-R5: one request, one row, written before the request is sent. Every path a call takes
+# through the harness is checked here against the same invariant: the number of requests the
+# provider saw equals the number of `cached=0` rows, in the process and after reopening the log.
+
+
+def logged_requests(path, role="answer"):
+    """Rows of requests sent to a provider, as a new process reads them from the usage log."""
+    db = sqlite3.connect(str(path))
+    try:
+        return list(db.execute("SELECT ok, error IS NOT NULL FROM usage WHERE cached=0 AND role=?"
+                               " ORDER BY id", (role,)))
+    finally:
+        db.close()
+
+
+class BlockingBackend(CountingBackend):
+    """Counts a request the moment it is sent and then never answers it, like a run cut short."""
+
+    def __init__(self):
+        super().__init__("never")
+        self.sent = asyncio.Event()
+
+    async def call(self, messages, max_tokens, temperature, json_schema):
+        self.requests += 1
+        self.sent.set()
+        await asyncio.Event().wait()
+
+
+def test_a_request_cut_short_is_on_record_and_keeps_its_call_spent(tmp_path):
+    # The process ends between the send and the reply: the row is already committed, so a new
+    # process counts the request instead of handing its share of the budget out a second time.
+    backend = BlockingBackend()
+    client = budget_client(tmp_path, backend, max_calls=1, retries=0)
+
+    async def cut_short():
+        task = asyncio.ensure_future(client.complete("answer", [{"role": "user", "content": "where?"}]))
+        await backend.sent.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cut_short())
+    assert backend.requests == 1
+    client.usage.close()
+    assert logged_requests(tmp_path / "usage.sqlite") == [(0, 1)], "the sent request is on record"
+    assert restored_calls(tmp_path) == 1, "its call stays spent"
+
+
+def test_a_parallel_stop_at_the_budget_leaves_nothing_for_a_resume_to_spend_again(tmp_path):
+    # KM2051-R5: a parallel group used to stop at `max_calls` while the requests already sent were
+    # still waiting for their replies. They left no row, so `--resume` restored a lower used share
+    # and spent the freed part of the budget on new requests.
+    backend = BlockingBackend()
+    client = budget_client(tmp_path, backend, max_calls=2, retries=0)
+
+    async def group():
+        asks = [client.complete("answer", [{"role": "user", "content": f"q{i}"}]) for i in range(3)]
+        with pytest.raises(BudgetExceeded):
+            await asyncio.gather(*asks)
+        for task in asyncio.all_tasks() - {asyncio.current_task()}:
+            task.cancel()
+
+    asyncio.run(group())
+    assert backend.requests == 2, "the third question is refused before anything leaves the machine"
+    assert client.real_calls["answer"] == 2
+    client.usage.close()
+    assert logged_requests(tmp_path / "usage.sqlite") == [(0, 1), (0, 1)], "both sent requests on record"
+    assert restored_calls(tmp_path) == 2
+
+    # the resumed run: the same log, the same budget, nothing left to spend
+    resumed = budget_client(tmp_path, backend, max_calls=2, retries=0)
+    with pytest.raises(BudgetExceeded):
+        ask(resumed, "q0")
+    assert backend.requests == 2, "a resume must not send a request the stopped run already paid for"
+    resumed.usage.close()
+
+
+class FailingFirstBackend(CountingBackend):
+    """Fails its first request with the given exception and answers the next one."""
+
+    def __init__(self, exc, reply):
+        super().__init__(reply)
+        self.exc = exc
+
+    async def call(self, messages, max_tokens, temperature, json_schema):
+        self.requests += 1
+        if self.requests == 1:
+            raise self.exc
+        return self.replies[-1], self.model, self.tokens[0], self.tokens[1], False
+
+
+def http_error(status):
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    response = httpx.Response(status, request=request)
+    return httpx.HTTPStatusError(f"{status}", request=request, response=response)
+
+
+def test_a_transport_error_spends_its_call_and_leaves_exactly_one_row(tmp_path):
+    backend = FailingFirstBackend(http_error(500), "Leeds")
+    client = budget_client(tmp_path, backend, max_calls=2, retries=1)
+    assert ask(client, "where?").text == "Leeds"
+    assert backend.requests == 2
+    client.usage.close()
+    assert logged_requests(tmp_path / "usage.sqlite") == [(0, 1), (1, 0)], "the failure and the answer"
+    assert restored_calls(tmp_path) == 2
+
+
+def test_a_refused_request_the_provider_will_retry_still_leaves_its_own_row(tmp_path):
+    # A quota refusal waits on the clock instead of spending a retry, but the request was sent.
+    backend = FailingFirstBackend(http_error(429), "Leeds")
+    config = stub_config()
+    config["llm"] = {**config["llm"], "retries": 0, "quota_wait_seconds": 0}
+    config["roles"]["answer"] = {**config["roles"]["answer"], "max_calls": 2}
+    client = LLMClient(config, tmp_path / "cache.sqlite", usage_db=tmp_path / "usage.sqlite")
+    client.backends["answer"] = backend
+    assert ask(client, "where?").text == "Leeds"
+    assert backend.requests == 2
+    client.usage.close()
+    assert logged_requests(tmp_path / "usage.sqlite") == [(0, 1), (1, 0)]
+    assert restored_calls(tmp_path) == 2
+
+
+def test_a_cache_hit_sends_nothing_and_spends_nothing(tmp_path):
+    backend = CountingBackend("Leeds")
+    client = budget_client(tmp_path, backend, max_calls=1, retries=0)
+    assert ask(client, "where?").text == "Leeds"
+    assert ask(client, "where?").cached is True, "the second question is served from the cache"
+    assert backend.requests == 1
+    assert client.real_calls["answer"] == 1
+    client.usage.close()
+    assert restored_calls(tmp_path) == 1, "a cache hit is not a request"

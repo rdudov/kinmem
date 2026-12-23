@@ -236,11 +236,18 @@ being deleted: the report and `audit.py` read the kept slice, while the actual s
 run and the used share of each role's `max_calls` budget are counted from every row, superseded
 ones included. The report says how many such calls a run carries.
 
-`max_calls` bounds requests, not answers: a re-sampled empty or cut-off reply, a retried transport
-error and a request the provider refused each count as one, are checked against the budget before
-they are sent, and each leaves its own `cached=0` row. A run therefore stops at the limit rather
-than one retry chain past it, and the used share is the same number inside the process and after
-the usage log is reopened. A cache hit is free and counts for nothing.
+`max_calls` bounds requests, not answers, and the whole accounting rests on one rule, held in one
+place (`LLMClient._reserve`): **a request is counted and written to the log before it is sent, and
+nothing else writes a request row.** Checking the budget, raising the role's counter and inserting
+the `cached=0` row happen in one step with nothing awaited between them; the reply, the failure or
+the refusal is then written into that same row (`_settle`). So a re-sampled empty or cut-off reply,
+a retried transport error and a request the provider refused each count as one and leave one row,
+and a request whose outcome never came back — the run stopped at the limit while its parallel
+siblings were still waiting, the process crashed, the machine was signalled — leaves its row too,
+marked as sent with no outcome. A resumed run counts every `cached=0` row, those included, so it
+can never hand out a second time a share of the budget that was already spent; the used share is
+the same number inside the process and after the usage log is reopened. A cache hit is served
+without a request: it is free, it is logged as `cached=1`, and it counts for nothing.
 
 A cached judge reply that yields no verdict on the rubric — text that does not parse, or a parsed
 score that is not a point on the scale — is asked again past the cache. Otherwise that one reply
