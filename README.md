@@ -73,7 +73,7 @@ import sqlite3
 from kinmem import (ContextAssembler, ContextCompressor, QueryMemoryStores,
                     SQLiteConversationLog, SQLiteProfileStore)
 
-connection = sqlite3.connect("chat.sqlite3")
+connection = sqlite3.connect(database="chat.sqlite3")
 # Messages, summaries and the work queue
 log = SQLiteConversationLog(connection=connection, assistant_id="my-bot")
 # User profiles, in the same database
@@ -138,8 +138,8 @@ async def answer(user_id, message):
 
     # After the reply: store it and pass this turn, and only this turn, to Kinmem.
     reply = log.append(user_id=user_id, role="assistant", content=reply_text)
-    asyncio.create_task(
-        compressor.compress_context_background(user_id=user_id, turn=[message, reply]))
+    asyncio.create_task(coro=compressor.compress_context_background(
+        user_id=user_id, turn=[message, reply]))
     return reply_text
 
 
@@ -189,7 +189,7 @@ same cycle against the real providers and costs a few cents.
 - A profile batch that keeps failing is dropped and its facts are lost from the profile; a
   full profile drops every new batch until space is made. Watch the `dropped` event.
 - Kinmem sets no time limit on building a context. Wrap the call, for example
-  `async with asyncio.timeout(10): context = await assembler.assemble(...)`, and answer
+  `async with asyncio.timeout(delay=10): context = await assembler.assemble(...)`, and answer
   without memory on `TimeoutError`.
 - Tested on Linux.
 

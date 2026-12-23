@@ -36,7 +36,7 @@ class DemoGateway:
 
 async def main():
     # Profiles live in the host's database; an in-memory one keeps the demo disposable.
-    db = sqlite3.connect(":memory:")
+    db = sqlite3.connect(database=":memory:")
     store = SQLiteProfileStore(connection=db, assistant_id="demo")
     introduction = {"id": 1, "role": "user", "timestamp": "2026-03-04", "content": "Please call me Sam."}
     create_profile(store=store, user_id="u1", first_message=introduction)
@@ -55,4 +55,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main=main())

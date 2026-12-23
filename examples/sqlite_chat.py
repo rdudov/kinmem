@@ -25,19 +25,19 @@ class FixtureGateway:
         if call.purpose == "context_compression_l1":
             return ModelReply(content="[2026-04-02] Mel will stage a play on June 2.")
         if call.purpose == "search_keywords":
-            return ModelReply(content=json.dumps({"main_topic": "opening night", "keywords": ["play", "opens"],
-                                                  "keywords_alt": []}))
-        data = json.loads(call.prompt)
+            return ModelReply(content=json.dumps(obj={"main_topic": "opening night", "keywords": ["play", "opens"],
+                                                      "keywords_alt": []}))
+        data = json.loads(s=call.prompt)
         if call.purpose == "memory_profile_update":
             source = data["new_messages"][2]
-            return ModelReply(content=json.dumps({"edits": [{
+            return ModelReply(content=json.dumps(obj={"edits": [{
                 "action": "add_record", "subject": "Mel", "field": "Opening night",
                 "text": "The play opens on June 2.", "sources": [source["id"]],
             }]}))
         if call.purpose == "memory_query_select":
             keys = [row["id"] for row in data["memory_store"]["records"]
                     if row["id"] not in data["memory_store"]["fixed_core_ids"]]
-            return ModelReply(content=json.dumps({"record_ids": keys, "histories": []}))
+            return ModelReply(content=json.dumps(obj={"record_ids": keys, "histories": []}))
         if call.purpose == "memory_raw_compact":
             best = next(row for row in data["conversation_history"] if row.get("match_rank") == 1)
             return ModelReply(content=f"Mel's play opens on June 2 ({best['id']}).")
@@ -45,7 +45,7 @@ class FixtureGateway:
 
 
 def open_memory(database, gateway):
-    db = sqlite3.connect(database)
+    db = sqlite3.connect(database=database)
     log = SQLiteConversationLog(connection=db, assistant_id=ASSISTANT)
     # The same connection, so profile writes join the queue's transactions.
     profiles = SQLiteProfileStore(connection=db, assistant_id=ASSISTANT)
@@ -99,4 +99,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main=main())

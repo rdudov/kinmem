@@ -103,7 +103,7 @@ bootstrap = ProfileBootstrap(compressor=compressor, store=profiles,
                              progress=saved_progress, save_progress=keep_progress)
 
 plan = bootstrap.plan(user_id=user_id)          # counts the model calls, calls no model
-minutes = round(plan.seconds(per_call=10.0) / 60)
+minutes = round(number=plan.seconds(per_call=10.0) / 60)
 print(plan.model_calls, "model calls, about", minutes, "minutes")
 
 profile = await bootstrap.run(user_id=user_id)  # stores the profile; None if none was found
@@ -179,7 +179,7 @@ assembler = ContextAssembler(compressor=compressor, settings=ContextSettings())
 
 async def reply_prompt(user_id, text):
     message = log.append(user_id=user_id, role="user", content=text)   # store it first
-    async with asyncio.timeout(10):        # Kinmem sets no time limit of its own
+    async with asyncio.timeout(delay=10):  # Kinmem sets no time limit of its own
         context = await assembler.assemble(user_id=user_id, message=message)
     system = f"{YOUR_INSTRUCTIONS}\n\n{context.text}"
     messages = [{"role": m["role"], "content": m["content"]}
@@ -247,7 +247,7 @@ async def memory_for(user_id, message, hits, recent):
     profile = stores.for_user(user_id=user_id)
     if profile is None:
         return "", ()
-    async with asyncio.timeout(30):          # the library sets no end-to-end deadline
+    async with asyncio.timeout(delay=30):    # the library sets no end-to-end deadline
         result = await profile.synthesize(question=message, user_id=user_id,
                                           raw_fragments=hits, recent_fragments=recent)
     return result.context, result.provenance
@@ -278,8 +278,8 @@ First store both messages of the turn in your log, then pass that turn:
 import asyncio
 
 reply = log.append(user_id=user_id, role="assistant", content=reply_text)
-asyncio.create_task(
-    compressor.compress_context_background(user_id=user_id, turn=[message, reply]))
+asyncio.create_task(coro=compressor.compress_context_background(
+    user_id=user_id, turn=[message, reply]))
 ```
 
 Storing first is a requirement, not advice: Kinmem summarizes and marks only rows your log

@@ -56,7 +56,7 @@ async def main():
     gateway = from_env(events=show)
     with TemporaryDirectory() as folder:
         database = Path(folder) / "chat.sqlite3"
-        db, uid = sqlite3.connect(database), "u1"
+        db, uid = sqlite3.connect(database=database), "u1"
         log = SQLiteConversationLog(connection=db, assistant_id="demo")
         profiles = SQLiteProfileStore(connection=db, assistant_id="demo")
         first = log.append(user_id=uid, role="user", content="Please call me Sam.", timestamp="2026-05-01")
@@ -68,7 +68,7 @@ async def main():
                                        memory_stores=stores, window=WindowSettings(min_pairs=4, max_pairs=6))
         stored = [first, log.append(user_id=uid, role="assistant", content="Nice to meet you, Sam!",
                                     timestamp="2026-05-01")]
-        for day, text in enumerate(TURNS, start=2):
+        for day, text in enumerate(iterable=TURNS, start=2):
             stamp = f"2026-05-{day:02}"
             stored.append(log.append(user_id=uid, role="user", content=text, timestamp=stamp))
             stored.append(log.append(user_id=uid, role="assistant", content="Thanks for telling me.",
@@ -86,7 +86,7 @@ async def main():
         cat_turns = {turn["id"] for turn in stored if "Pixel" in turn["content"]}
         question = "What is my cat called?"
         print("Read after reopening the database, from the profile only")
-        db = sqlite3.connect(database)
+        db = sqlite3.connect(database=database)
         log = SQLiteConversationLog(connection=db, assistant_id="demo")
         reopened = QueryMemoryStores(gateway=gateway, store=SQLiteProfileStore(connection=db, assistant_id="demo"))
         reopened = reopened.for_user(user_id=uid)
@@ -115,4 +115,4 @@ def check(result, kind, sources, what):
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main=main())
