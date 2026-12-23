@@ -181,7 +181,7 @@ history to delete.
 
 `ContextAssembler.assemble` builds everything the reply model gets besides your own system
 prompt and the new message: the recent turns, the newest summaries, the search of the user's
-log and the memory block ([Integration, step 7](INTEGRATION.md#7-build-the-reply-context)).
+log and the memory block ([Integration, step 6](INTEGRATION.md#6-build-the-reply-context)).
 
 ```mermaid
 sequenceDiagram

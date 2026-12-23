@@ -73,7 +73,7 @@ from kinmem.providers import from_env
 gateway = from_env()    # the only code that reads the environment
 ```
 
-Kinmem uses several cheap models for different stages, not one strong model for everything
+Kinmem calls cheap models for its own work
 ([Models](https://github.com/rdudov/kinmem/blob/main/docs/MODELS.md)). Your own model still
 writes the answer to the user. For another provider, implement `ModelGateway`: one
 `async complete(call) -> ModelReply` method.
@@ -83,15 +83,17 @@ writes the answer to the user. For another provider, implement `ModelGateway`: o
 ```python
 import sqlite3
 
-from kinmem import (ContextAssembler, ContextCompressor, QueryMemoryStores, SQLiteConversationLog,
-                    SQLiteProfileStore)
+from kinmem import (ContextAssembler, ContextCompressor, QueryMemoryStores,
+                    SQLiteConversationLog, SQLiteProfileStore)
 
 connection = sqlite3.connect("chat.sqlite3")
-log = SQLiteConversationLog(connection=connection, assistant_id="my-bot")       # messages, summaries, queue
-profiles = SQLiteProfileStore(connection=connection, assistant_id="my-bot")     # profiles
+# Messages, summaries and the work queue
+log = SQLiteConversationLog(connection=connection, assistant_id="my-bot")
+# User profiles, in the same database
+profiles = SQLiteProfileStore(connection=connection, assistant_id="my-bot")
 stores = QueryMemoryStores(gateway=gateway, store=profiles)
-compressor = ContextCompressor(database_manager=log, gateway=gateway, assistant_id="my-bot",
-                               memory_stores=stores)
+compressor = ContextCompressor(database_manager=log, gateway=gateway,
+                               assistant_id="my-bot", memory_stores=stores)
 assembler = ContextAssembler(compressor=compressor)
 ```
 
@@ -101,63 +103,81 @@ implement `kinmem.SearchableLog` over it instead
 
 ## Start memory for a user
 
-Kinmem learns about a user only once they have a profile. For a new user, create one from
-their first message:
+Kinmem learns about a user only after they have a profile. Create it once, when a new user
+first writes, from something they told you about themselves:
 
 ```python
-first = log.append(user_id="u1", role="user", content="Hi, I'm Sam.")
-profiles.create_profile(user_id="u1", profile={
-    "core_ids": ["intro"],
-    "records": [{"id": "intro", "subject": "User", "field": "Introduction", "value": first["content"],
-                 "status": "current", "dates": [first["timestamp"][:10]],
-                 "source_ids": [f"db:{first['id']}"]}],
-    "tracks": [],
-})
+user_id = "u1"
+first = log.append(user_id=user_id, role="user", content="Hi, I'm Sam.")
+
+if profiles.load_profile(user_id=user_id) is None:
+    profiles.create_profile(user_id=user_id, profile={
+        "core_ids": ["name"],
+        "records": [{
+            "id": "name", "subject": "User", "field": "Name", "value": "Sam",
+            "status": "current",
+            "dates": [first["timestamp"][:10]],
+            "source_ids": [f"db:{first['id']}"],    # the message the fact came from
+        }],
+        "tracks": [],
+    })
 ```
 
-For a user who already has a conversation in your database, build the profile from that
-history instead ([Integration: create profiles](https://github.com/rdudov/kinmem/blob/main/docs/INTEGRATION.md#5-create-profiles)).
+Later facts come from the conversation itself. For a user who already has a conversation in
+your database, build the profile from that history instead
+([Integration: create profiles](https://github.com/rdudov/kinmem/blob/main/docs/INTEGRATION.md#5-create-profiles)).
 
 ## Answer a message
 
 ```python
 import asyncio
 
-# Inside your async message handler.
-# 1. Store the user's message. `append` returns the entry Kinmem expects in the calls below.
-message = log.append(user_id="u1", role="user", content="Do you remember why we were selling the sofa?")
 
-# 2. Before the reply: build the context. Kinmem reads the earlier conversation from the log.
-context = await assembler.assemble(user_id="u1", message=message)
+async def answer(user_id, message):
+    """`message` is what `log.append` returned for the user's new message."""
+    # Before the reply: Kinmem reads the earlier conversation from the log.
+    context = await assembler.assemble(user_id=user_id, message=message)
 
-# 3. Call your model.
-#    context.text   memory about this message, then summaries of older turns: system prompt
-#    context.recent the latest turns, oldest first, ending before `message`
-reply_text = await your_model(
-    system=f"{YOUR_INSTRUCTIONS}\n\n{context.text}",
-    messages=[{"role": m["role"], "content": m["content"]} for m in [*context.recent, message]],
-)
+    # context.text    memory for this message, then summaries of older turns
+    # context.recent  the latest turns, oldest first, ending before `message`
+    reply_text = await your_model(
+        system=f"{YOUR_INSTRUCTIONS}\n\n{context.text}",
+        messages=[{"role": m["role"], "content": m["content"]}
+                  for m in [*context.recent, message]],
+    )
 
-# 4. After the reply: store it and pass this turn, and only this turn, to Kinmem.
-reply = log.append(user_id="u1", role="assistant", content=reply_text)
-asyncio.create_task(compressor.compress_context_background(user_id="u1", turn=[message, reply]))
+    # After the reply: store it and pass this turn, and only this turn, to Kinmem.
+    reply = log.append(user_id=user_id, role="assistant", content=reply_text)
+    asyncio.create_task(
+        compressor.compress_context_background(user_id=user_id, turn=[message, reply]))
+    return reply_text
+
+
+# In your async code: answer Sam's greeting, then the next question.
+await answer(user_id=user_id, message=first)    # "Hi Sam! How can I help?"
+
+message = log.append(user_id=user_id, role="user", content="What should you call me?")
+await answer(user_id=user_id, message=message)  # "Sam."
 ```
+
+For the second question, `context.text` holds the record `User · Name: Sam`, and
+`context.source_ids` names the greeting it came from. `context.recent` holds the first turn.
 
 - Pass what `log.append` returned. A message that is not stored in the log raises
   `kinmem.TurnNotLogged`, and nothing is done.
 - The new message goes to your model once, at the end: `context.recent` does not include it.
-- After a turn, Kinmem waits until enough turns have accumulated. Then it summarizes the oldest
-  of them and creates or updates the user's records and stories, off the reply path
-  ([Mechanism](https://github.com/rdudov/kinmem/blob/main/docs/MECHANISM.md#when-write-does-something)).
+- When enough turns have accumulated, Kinmem summarizes the oldest of them and creates or
+  updates the user's records and stories, off the reply path
+  ([how](https://github.com/rdudov/kinmem/blob/main/docs/MECHANISM.md#when-write-does-something)).
 
-See every step of adding memory to your application, including your own database, in the
+To add memory to your own application and database, follow the
 [Integration guide](https://github.com/rdudov/kinmem/blob/main/docs/INTEGRATION.md).
 
 ## Documentation
 
 | | |
 | --- | --- |
-| [Integration guide](https://github.com/rdudov/kinmem/blob/main/docs/INTEGRATION.md) | Step by step: database, gateway, profiles, write, read |
+| [Integration guide](https://github.com/rdudov/kinmem/blob/main/docs/INTEGRATION.md) | Step by step: database, models, profiles, reply context, saving a turn |
 | [Reference](https://github.com/rdudov/kinmem/blob/main/docs/REFERENCE.md) | Every public class and method, the host protocols, row formats, events, model calls, code map |
 | [Storage](https://github.com/rdudov/kinmem/blob/main/docs/STORAGE.md) | What your database holds, what Kinmem adds, personal data, deleting a user |
 | [Mechanism](https://github.com/rdudov/kinmem/blob/main/docs/MECHANISM.md) | Write and read step by step, the queue, limits |

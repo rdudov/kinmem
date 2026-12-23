@@ -1,7 +1,7 @@
 # Models
 
-**Different stages use different models, not one strong model for everything.** Every
-`ModelCall` names a model class; your gateway maps each class to a model. Selection needs a
+Each stage of Kinmem's work calls the model that suits it. Every `ModelCall` names a model
+class, and your gateway maps each class to a model. Selection needs a
 fast model that copies IDs exactly, writing needs a cheap reasoning model, reading search hits
 needs a long context, and compaction needs a careful summarizer.
 
@@ -24,7 +24,7 @@ with its token budget and expected reply.
 ## Ready adapters: `kinmem.providers`
 
 ```sh
-python -m pip install ".[providers]"         # in a source checkout; adds aiohttp, the core stays dependency-free
+python -m pip install ".[providers]"    # in a source checkout; adds aiohttp
 export DEEPSEEK_API_KEY=... GEMINI_API_KEY=...   # or only OPENROUTER_API_KEY
 ```
 

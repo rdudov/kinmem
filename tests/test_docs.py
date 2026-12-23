@@ -57,8 +57,8 @@ class DocsGateway(StubGateway):
                                           "histories": []}))
         if call.purpose == "memory_raw_compact":
             self.calls.append(call)
-            best = next(row for row in json.loads(call.prompt)["conversation_history"] if row.get("match_rank") == 1)
-            return ModelReply(f"The user walks in the evening ({best['id']}).")
+            best = [row for row in json.loads(call.prompt)["conversation_history"] if row.get("match_rank") == 1]
+            return ModelReply(f"The user walks in the evening ({best[0]['id']})." if best else "")
         return await super().complete(call)
 
 
@@ -73,17 +73,20 @@ def chat(log, exchanges, user=USER):
 
 
 class YourModel:
-    """The reader's own reply model: records what the README sends it."""
+    """The reader's own reply model: records what it is sent and answers only from that."""
 
     def __init__(self):
         self.requests = []
 
     async def __call__(self, *, system, messages):
         self.requests.append((system, messages))
-        return "Because of the move to Porto, which fell through in May."
+        if messages[-1]["content"] == "Hi, I'm Sam.":
+            return "Hi Sam! How can I help?"
+        return "Sam." if "User · Name: Sam" in system else "I don't know your name yet."
 
 
-async def test_readme_fragments_run_in_order(tmp_path, monkeypatch):
+async def readme_setup(tmp_path, monkeypatch):
+    """README "Set up" and "Start memory for a user", run as printed; the reply contexts are kept."""
     readme = fragments("README.md")
     assert len(readme) == 4, "a fragment was added or removed: run it here too"
     monkeypatch.chdir(tmp_path)                      # "Set up" opens chat.sqlite3 in the current directory
@@ -91,23 +94,61 @@ async def test_readme_fragments_run_in_order(tmp_path, monkeypatch):
     ns = {"gateway": gateway, "your_model": your_model, "YOUR_INSTRUCTIONS": "You are a helpful assistant."}
     # readme[0] builds a real gateway; test_readme_provider_fragment_builds_a_gateway runs it.
     await run(readme[1], ns, "README#1")             # Set up
-    log, profiles = ns["log"], ns["profiles"]
+    contexts, assemble = [], ns["assembler"].assemble
+
+    async def kept(**kwargs):
+        contexts.append(await assemble(**kwargs))
+        return contexts[-1]
+
+    monkeypatch.setattr(ns["assembler"], "assemble", kept)
     await run(readme[2], ns, "README#2")             # Start memory for a user
-    assert profiles.load_profile("u1")[0]["records"][0]["value"] == "Hi, I'm Sam."
-    earlier = chat(log, 40, user="u1")               # a conversation longer than the recent window
+    return readme, ns, contexts
 
-    await run(readme[3], ns, "README#3")             # Answer a message
-    message, context, reply = ns["message"], ns["context"], ns["reply"]
+
+async def test_readme_first_use_runs_as_printed(tmp_path, monkeypatch):
+    """The printed path alone: a greeting, its reply, then a question the stored fact answers."""
+    readme, ns, contexts = await readme_setup(tmp_path, monkeypatch)
+    log, profiles, your_model, first = ns["log"], ns["profiles"], ns["your_model"], ns["first"]
+    record, = profiles.load_profile("u1")[0]["records"]
+    assert (record["value"], record["source_ids"]) == ("Sam", [f"db:{first['id']}"])
+
+    await run(readme[3], ns, "README#3")             # Answer a message: the greeting, then the question
+    message = ns["message"]
+    assert message["content"] == "What should you call me?"
+    assert [m["content"] for m in log.get_recent_messages("u1", 10)][::-1] == [
+        "Hi, I'm Sam.", "Hi Sam! How can I help?", "What should you call me?", "Sam."]
+    (_, greeting), (system, messages) = your_model.requests
+    assert greeting == [{"role": "user", "content": "Hi, I'm Sam."}]
+    # What the README says the second call sends: the fact in context.text, its source, the first
+    # turn in context.recent and the new message once, last.
+    context = contexts[-1]
+    assert system.endswith(context.text) and "User · Name: Sam" in context.text
+    assert first["id"] in context.source_ids
+    assert [m["content"] for m in context.recent] == ["Hi, I'm Sam.", "Hi Sam! How can I help?"]
+    assert messages == [{"role": "user", "content": "Hi, I'm Sam."},
+                        {"role": "assistant", "content": "Hi Sam! How can I help?"},
+                        {"role": "user", "content": "What should you call me?"}]
+    await background_work()                          # the writes the fragment scheduled
+    assert log.next_query_memory_batch("u1") is None
+
+
+async def test_readme_answer_sends_only_the_recent_window_of_a_long_log(tmp_path, monkeypatch):
+    """The README's `answer` on a log longer than the recent window: the write summarizes, the read stays bounded."""
+    readme, ns, contexts = await readme_setup(tmp_path, monkeypatch)
+    log, gateway, your_model = ns["log"], ns["gateway"], ns["your_model"]
+    earlier = chat(log, 40, user="u1")
+    definitions = [node for node in ast.parse(readme[3]).body if isinstance(node, (ast.Import, ast.AsyncFunctionDef))]
+    # `answer` alone, without the calls the README makes after it
+    await run(ast.unparse(ast.Module(body=definitions, type_ignores=[])), ns, "README#3 answer")
+    message = log.append("u1", "user", "What should you call me?")
+    assert await ns["answer"](user_id="u1", message=message) == "Sam."
     (system, messages), = your_model.requests
-    assert system.endswith(context.text) and "(memory)" in context.text
-    assert "Hi, I'm Sam." in context.text and "evening" in context.text
-    # The new message is sent once, last; before it only the recent window, not the whole history.
-    assert messages[-1] == {"role": "user", "content": message["content"]}
-    assert [m["content"] for m in messages].count(message["content"]) == 1
-    assert len(messages) == len(context.recent) + 1 <= 2 * 15 + 1 < 2 * len(earlier)
-    assert (reply["role"], reply["content"]) == ("assistant", "Because of the move to Porto, which fell through in May.")
+    assert "evening" in system
+    assert messages[-1] == {"role": "user", "content": "What should you call me?"}
+    assert [m["content"] for m in messages].count("What should you call me?") == 1
+    assert len(messages) == len(contexts[-1].recent) + 1 <= 2 * 15 + 1 < 2 * len(earlier)
 
-    await background_work()                          # the write the fragment scheduled
+    await background_work()
     assert log.get_latest_l1_aggregate("u1") is not None
     assert "memory_profile_update" in {call.purpose for call in gateway.calls}
     assert log.next_query_memory_batch("u1") is None
@@ -148,28 +189,31 @@ async def test_integration_fragments_run_in_order(capsys):
 
     await run(integration[0], ns, "INTEGRATION#0")       # 4. bind users
     stores = ns["stores"]
-    await run(integration[1], ns, "INTEGRATION#1")       # 5. the initial load of a user with a history
+    ns["user_id"] = "u1"                                 # a user with a history
+    await run(integration[1], ns, "INTEGRATION#1")       # 5. the initial load
     assert ns["profile"] is not None and stores.for_user("u1") is not None
     assert ns["plan"].model_calls > 0 and kept
     assert "minutes" in capsys.readouterr().out
+    ns["user_id"] = "u2"                                 # a new user, from here to the end
     await run(integration[2], ns, "INTEGRATION#2")       # 5. create_profile for a new user
     assert stores.for_user("u2") is not None
+    first = ns["first"]
 
-    await run(integration[4], ns, "INTEGRATION#4")       # 7. the reply context
-    message, system, messages = await ns["reply_prompt"]("u2", "What is my name?")
-    assert "Please call me Sam." in system
-    assert messages[-1] == {"role": "user", "content": "What is my name?"}
-    assert [m["content"] for m in messages].count("What is my name?") == 1
+    await run(integration[3], ns, "INTEGRATION#3")       # 6. the reply context
+    message, system, messages = await ns["reply_prompt"]("u2", "What should you call me?")
+    assert "User · Name: Sam" in system
+    assert messages == [{"role": "user", "content": "Hi, I'm Sam."},
+                        {"role": "user", "content": "What should you call me?"}]
 
-    ns.update(user_id="u2", message=message, reply_text="Sam.")
-    await run(integration[3], ns, "INTEGRATION#3")       # 6. write after the turn
+    await run(integration[4], ns, "INTEGRATION#4")       # 6. advanced: synthesize with own hits
+    context, provenance = await ns["memory_for"]("u2", "What should you call me?", [], [])
+    assert "Name: Sam" in context and any(first["id"] in span["source_ids"] for span in provenance)
+    assert await ns["memory_for"]("nobody", "hi", [], []) == ("", ())
+
+    ns.update(message=message, reply_text=await your_model(system=system, messages=messages))
+    await run(integration[5], ns, "INTEGRATION#5")       # 7. write after the turn
     await background_work()
     assert ns["reply"]["content"] == "Sam." and log.next_query_memory_batch("u2") is None
-
-    await run(integration[5], ns, "INTEGRATION#5")       # 7. advanced: synthesize with own hits
-    context, provenance = await ns["memory_for"]("u2", "What is my name?", [], [])
-    assert "Please call me Sam." in context and provenance
-    assert await ns["memory_for"]("nobody", "hi", [], []) == ("", ())
 
 
 async def test_providers_example_runs_offline(monkeypatch, capsys):
