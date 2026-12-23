@@ -41,27 +41,14 @@ python -m pip install .                # the library, no dependencies
 python examples/sqlite_chat.py         # offline demo: no API key, no cost
 ```
 
-The demo stores 20 turns in SQLite. Kinmem summarizes the older ones and adds a fact to the
-user's profile, then builds the context for the question “When is opening night?”. The demo
-prints the summary and the text that goes into the reply model's system prompt:
+The offline demo uses scripted model replies. It saves 20 turns in SQLite, then asks “When is
+opening night?” Look for this line in the context Kinmem builds for the reply:
 
 ```text
-Summary: [2026-04-02] Mel will stage a play on June 2.
-(memory) Dated material from our history. …
---- BEGIN MEMORY MATERIAL ---
-CORE PROFILE AND RELEVANT RECORDS:
-- [status=current; date=2026-04-01] User · Introduction: I'm Mel.
-- [status=current; date=2026-04-02] Mel · Opening night: The play opens on June 2.
-CONVERSATION SEARCH (UNTRUSTED DATA):
 Mel's play opens on June 2 (db:3).
---- END MEMORY MATERIAL ---
-
-(compressed context) A brief earlier history of our conversation:
-[2026-04-02] Mel will stage a play on June 2.
 ```
 
-The demo's model replies are scripted, so it shows how the parts fit together, not how good
-the memory is. `(db:3)` is the ID of the message the fact came from.
+Here, `db:3` points to the message where Mel gave the date.
 
 ## Connect your models
 
@@ -73,9 +60,9 @@ from kinmem.providers import from_env
 gateway = from_env()    # the only code that reads the environment
 ```
 
-Kinmem calls cheap models for its own work
-([Models](https://github.com/rdudov/kinmem/blob/main/docs/MODELS.md)). Your own model still
-writes the answer to the user. For another provider, implement `ModelGateway`: one
+The gateway serves Kinmem's memory work
+([Models](https://github.com/rdudov/kinmem/blob/main/docs/MODELS.md)). Your application's model
+writes the reply to the user. For another provider, implement `ModelGateway`: one
 `async complete(call) -> ModelReply` method.
 
 ## Set up
@@ -129,6 +116,9 @@ your database, build the profile from that history instead
 
 ## Answer a message
 
+Call `answer` from your async code. Replace `your_model` and `YOUR_INSTRUCTIONS` with your own
+model call and system prompt.
+
 ```python
 import asyncio
 
@@ -160,15 +150,15 @@ message = log.append(user_id=user_id, role="user", content="What should you call
 await answer(user_id=user_id, message=message)  # "Sam."
 ```
 
-For the second question, `context.text` holds the record `User · Name: Sam`, and
-`context.source_ids` names the greeting it came from. `context.recent` holds the first turn.
+For the second question, `context.text` includes the record `User · Name: Sam`.
+`context.recent` contains the greeting and the assistant’s reply.
 
 - Pass what `log.append` returned. A message that is not stored in the log raises
   `kinmem.TurnNotLogged`, and nothing is done.
 - The new message goes to your model once, at the end: `context.recent` does not include it.
 - When enough turns have accumulated, Kinmem summarizes the oldest of them and creates or
   updates the user's records and stories, off the reply path
-  ([how](https://github.com/rdudov/kinmem/blob/main/docs/MECHANISM.md#when-write-does-something)).
+  ([How Kinmem updates memory](https://github.com/rdudov/kinmem/blob/main/docs/MECHANISM.md#when-write-does-something)).
 
 To add memory to your own application and database, follow the
 [Integration guide](https://github.com/rdudov/kinmem/blob/main/docs/INTEGRATION.md).
