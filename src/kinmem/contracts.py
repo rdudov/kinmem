@@ -154,6 +154,12 @@ class SearchableLog(ConversationLog, Protocol):
     def get_recent_messages(self, user_id: str, limit: int) -> list[dict]:
         """The user's latest `limit` messages by (`timestamp`, `id`), newest first."""
 
+    def get_messages_before(self, user_id: str, message_id: int, limit: int) -> list[dict]:
+        """The user's `limit` messages stored before `message_id` (smaller `id`), summarized or not, newest first.
+
+        The conversation the message followed when it was stored: what its search phrases are picked from.
+        """
+
     def save_message_keywords(self, user_id: str, message_id: int, keywords: str) -> None:
         """Store `keywords` as the keyword index of the user's message `message_id` (replace any earlier)."""
 

@@ -194,6 +194,7 @@ sequenceDiagram
 
     App->>CA: assemble(user, message)
     CA->>Log: get_l1_aggregates (5 newest), their messages, get_messages_without_aggregate → prepare_context → recent window
+    CA->>Log: get_messages_before (4, the turns before the message)
     CA->>GW: search_keywords · SERVICE
     CA->>Log: save_message_keywords (the message's keyword index)
     CA->>Log: search_messages, get_recent_messages (60)

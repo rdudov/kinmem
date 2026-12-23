@@ -27,8 +27,8 @@ from typing import Optional
 
 from .contracts import ContextSettings, SearchableLog, Today
 from .l1 import ContextCompressor, _answers_after_questions, _sha256
-from .search import (FULL_CONTENT_CHARS, RAW_FALLBACK_LIMIT, format_hits, history_search_terms, keyword_index,
-                     phrase_order, rank_hits, search_phrases)
+from .search import (FULL_CONTENT_CHARS, PHRASE_CONTEXT_MESSAGES, RAW_FALLBACK_LIMIT, format_hits,
+                     history_search_terms, keyword_index, phrase_order, rank_hits, search_phrases)
 from .synthesis import MemorySynthesisResult
 from .text import FILE_START, MEMORY_END, MEMORY_START
 from .window import filter_history_by_limits, source_id
@@ -120,7 +120,7 @@ class ContextAssembler:
         """The logged conversation before the message, oldest first, each entry bound by `_memory_source`.
 
         The messages of the newest shown summaries, then those no summary covers, in conversation
-        order, up to the message: what the window is cut from and the search phrases read.
+        order, up to the message: what the window is cut from.
         """
         log, assistant_id = self.log, self.compressor.assistant_id
         summaries = [row for row in log.get_l1_aggregates(user_id, self.settings.summaries) if row["content"]]
@@ -130,6 +130,14 @@ class ContextAssembler:
         return [{**row, "_memory_source": {"user_id": user_id, "assistant_id": assistant_id, "id": row["id"],
                                            "sha256": _sha256(str(row["content"]))}}
                 for row in rows[:at]]
+
+    async def _phrases(self, user_id: str, text: str, message_id: int) -> dict:
+        """The message's search phrases, picked from the messages stored before it, wherever they are summarized.
+
+        The same model input whether the message is indexed as it arrives or later, from an older summary.
+        """
+        before = self.log.get_messages_before(user_id, message_id, PHRASE_CONTEXT_MESSAGES)
+        return await search_phrases(self.compressor.gateway, text, before[::-1], today=self._today, user_id=user_id)
 
     async def window(self, user_id: str, message: dict) -> tuple[list[dict], str]:
         """The recent messages and the summaries' text, as `assemble` puts them before `message`."""
@@ -157,7 +165,7 @@ class ContextAssembler:
         shown = {i for i in (source_id(user_id, assistant_id, m) for m in recent) if i is not None}
         excluded = shown | {message_id}
 
-        terms = await search_phrases(self.compressor.gateway, text, history, today=self._today, user_id=user_id)
+        terms = await self._phrases(user_id, text, message_id)
         if self.settings.index_keywords:
             self.log.save_message_keywords(user_id, message_id, keyword_index(terms))
         phrases = phrase_order(terms)
@@ -202,6 +210,5 @@ class ContextAssembler:
         text, message_id = self._logged(user_id, message)
         if not self.settings.index_keywords or message.get("role") != "user":
             return
-        history = self._history(user_id, message_id)
-        terms = await search_phrases(self.compressor.gateway, text, history, today=self._today, user_id=user_id)
+        terms = await self._phrases(user_id, text, message_id)
         self.log.save_message_keywords(user_id, message_id, keyword_index(terms))

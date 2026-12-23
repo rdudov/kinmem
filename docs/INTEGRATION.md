@@ -38,8 +38,8 @@ implements steps 1 and 2.
 
 Implement [`ConversationLog`](REFERENCE.md#conversationlog) (four methods plus
 `assistant_id`) and [`BatchQueue`](REFERENCE.md#batchqueue) (three methods) over those
-tables, and for the reply context the four `SearchableLog` methods (newest summaries, search,
-latest messages, keyword index; see `kinmem/contracts.py`). The two rules that matter most:
+tables, and for the reply context the five `SearchableLog` methods (newest summaries, search,
+latest messages, messages before a given one, keyword index; see `kinmem/contracts.py`). The two rules that matter most:
 
 - `save_l1_batch` stores the summary, marks its messages and queues their IDs in **one
   transaction**, and rolls back if another worker already marked any of them.

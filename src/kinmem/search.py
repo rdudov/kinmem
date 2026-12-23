@@ -43,11 +43,13 @@ EXCERPT_CHARS = 220
 FULL_CONTENT_CHARS = 8000
 #: Excerpts shown when no memory text came back: as many as the reader's own fallback cites.
 RAW_FALLBACK_LIMIT = QueryMemorySynthesizer.RAW_FALLBACK_LIMIT
+#: Messages before the new one that the phrase picker reads.
+PHRASE_CONTEXT_MESSAGES = 4
 
 
 def keyword_prompt(message: str, history: list[dict], today: date) -> str:
     recent = "\n".join(f"{'User' if m.get('role') == 'user' else 'Assistant'}: {str(m.get('content', ''))[:400]}"
-                       for m in history[-4:])
+                       for m in history[-PHRASE_CONTEXT_MESSAGES:])
     return (
         f"Today is {today.isoformat()}. Recent conversation:\n{recent or '(none)'}\n\n"
         f"New message from the user: {message}\n\n"
@@ -93,7 +95,7 @@ async def search_phrases(gateway: ModelGateway, message: str, history: list[dict
                          today: Callable[[], date] = date.today, user_id: str | None = None) -> dict:
     """One SERVICE call: {"main_topic", "keywords", "keywords_alt"} for this message. Empty on any failure.
 
-    `history` is the conversation before the message, oldest first; the last four turns are read.
+    `history` is the conversation before the message, oldest first; the last `PHRASE_CONTEXT_MESSAGES` are read.
     """
     terms = {"main_topic": "", "keywords": [], "keywords_alt": []}
     reply = await gateway.complete(ModelCall(

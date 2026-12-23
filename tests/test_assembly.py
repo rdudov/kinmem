@@ -244,6 +244,39 @@ async def test_the_context_read_from_the_log_is_the_one_the_passed_conversation_
 
 
 @pytest.mark.asyncio
+async def test_a_message_indexed_later_from_an_old_summary_gets_the_turns_before_it():
+    """The phrase picker reads the messages stored before the indexed one, wherever they are summarized.
+
+    Another user's turns are stored between; the same message indexed as it arrives, by
+    `assemble`, and after it moved into a summary older than the shown ones, gives one prompt.
+    """
+    gateway = Gateway(context_compression_l1=lambda call: f"Summary {len(call.prompt)}.")
+    log, assembler = memory(gateway)
+    entries = turns(log, "a", "I called the red orchard Alder.", "Nice name.")
+    turns(log, "b", "Secret of user b.", "Kept.")
+    message = ask(log, "a", "What did I call the orchard?")
+    prompts = []
+    for call in ("index_message", "assemble"):
+        gateway.calls.clear()
+        await getattr(assembler, call)("a", message)
+        prompts += [c.prompt for c in gateway.calls if c.purpose == "search_keywords"]
+    entries.append(message)
+    for n in range(60):
+        entries += turns(log, "a", f"Later topic {n} is a train " + "x" * (n * 37 % 400), f"Added train note {n}.")
+        await assembler.compressor.compress_context_background("a", entries[-2:])
+    summaries = log.get_l1_aggregates("a", 100)
+    position = next(n for n, row in enumerate(summaries)
+                    if message["id"] in {m["id"] for m in log.get_messages_by_aggregate_id(row["id"])})
+    assert position >= ContextSettings().summaries   # older than every shown summary
+    gateway.calls.clear()
+    await assembler.index_message("a", message)
+    prompts.append(gateway.calls[0].prompt)
+    assert prompts[0] == prompts[1] == prompts[2]
+    assert "User: I called the red orchard Alder.\nAssistant: Nice name." in prompts[0]
+    assert "train" not in prompts[0] and "user b" not in prompts[0]
+
+
+@pytest.mark.asyncio
 async def test_file_bodies_are_never_searched_or_read():
     gateway = Gateway()
     log, assembler = memory(gateway, profile_for=["a"])

@@ -43,7 +43,8 @@ the messages of the newest `ContextSettings.summaries` summaries, then the unsum
 
 1. `window`: `compressor.prepare_context` over that conversation, with the newest
    `ContextSettings.summaries` summaries; messages those summaries cover leave the window.
-2. One `search_keywords` call picks search phrases; `search_messages` finds the user's
+2. One `search_keywords` call picks search phrases from `message` and the four messages stored
+   before it (`get_messages_before`); `search_messages` finds the user's
    messages; Kinmem ranks them (`kinmem.search.rank_hits`: both roles, every match, rows shown
    whole in the window and `message` itself left out) and adds the `recent_messages` latest
    messages for the reader.
@@ -468,6 +469,7 @@ class SearchableLog(ConversationLog, Protocol):
     def get_l1_aggregates(self, user_id: str, limit: int) -> list[dict]: ...      # newest first: id, content
     def search_messages(self, user_id: str, terms: list[str]) -> list[dict]: ...  # rows + keywords
     def get_recent_messages(self, user_id: str, limit: int) -> list[dict]: ...    # newest first
+    def get_messages_before(self, user_id: str, message_id: int, limit: int) -> list[dict]: ...  # smaller id, newest first
     def save_message_keywords(self, user_id: str, message_id: int, keywords: str) -> None: ...
 ```
 
@@ -475,7 +477,10 @@ Needed only for `ContextAssembler`. `search_messages` returns every message of t
 `content` or stored `keywords` contains one of the casefolded `terms` (compare casefolded
 text); more rows are allowed, Kinmem checks each phrase itself. Rows are [log rows](#log-rows)
 plus `keywords`. Messages holding a persisted file block may be left out of search and of
-`get_recent_messages`; Kinmem drops them anyway.
+`get_recent_messages`; Kinmem drops them anyway. `get_messages_before` returns the user's
+`limit` messages stored before `message_id` (smaller `id`), summarized or not, newest first:
+the search phrases of a message are picked from them, so a message indexed later, from an old
+summary, gets the same model input as when it arrived.
 
 ### `BatchQueue`
 

@@ -213,6 +213,10 @@ class SQLiteConversationLog:
                           "AND instr(content, ?)=0 ORDER BY timestamp DESC, id DESC LIMIT ?",
                           *self._key(user_id), FILE_START, limit)
 
+    def get_messages_before(self, user_id, message_id, limit):
+        return self._rows(f"SELECT {MESSAGE_COLUMNS} FROM kinmem_messages WHERE assistant_id=? AND user_id=? "
+                          "AND id<? ORDER BY id DESC LIMIT ?", *self._key(user_id), message_id, limit)
+
     def save_message_keywords(self, user_id, message_id, keywords):
         with transaction(self.db):
             self.db.execute("UPDATE kinmem_messages SET keywords=? WHERE assistant_id=? AND user_id=? AND id=?",

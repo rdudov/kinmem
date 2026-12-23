@@ -39,8 +39,10 @@ every breaking change is listed here.
   the user's own conversation and the memory block (`ReplyContext`). Kinmem runs the search
   itself: one `search_keywords` call (`SERVICE`, at most 256 tokens) picks the phrases, the log
   finds the messages through the new `SearchableLog` protocol (`get_l1_aggregates`,
-  `search_messages`, `get_recent_messages`, `save_message_keywords`), and `kinmem.search` ranks
-  them. Each user message's phrases are stored as its keyword index, which later searches
+  `search_messages`, `get_recent_messages`, `get_messages_before`, `save_message_keywords`),
+  and `kinmem.search` ranks them. The phrases are picked from the message and the four
+  messages stored before it (`get_messages_before`, by log id), so a message indexed later,
+  after it moved into an older summary, gets the same model input as when it arrived. Each user message's phrases are stored as its keyword index, which later searches
   match: at no extra call when the message is passed to `assemble` as its stored row, one
   `search_keywords` call per message given to `index_message`. `ContextSettings(summaries=5,
   recent_messages=60, index_keywords=True)` holds the measured defaults; `index_keywords=False`
