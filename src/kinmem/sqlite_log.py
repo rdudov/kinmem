@@ -44,6 +44,7 @@ CREATE TABLE IF NOT EXISTS kinmem_messages(
     keywords TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS kinmem_messages_user ON kinmem_messages(assistant_id, user_id, aggregate_id);
+CREATE INDEX IF NOT EXISTS kinmem_messages_order ON kinmem_messages(assistant_id, user_id, id);
 CREATE TABLE IF NOT EXISTS kinmem_summaries(
     id INTEGER PRIMARY KEY,
     assistant_id TEXT NOT NULL,

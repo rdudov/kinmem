@@ -49,3 +49,14 @@ def test_profile_store_opens_on_the_migrated_database():
     store.create_profile("u1", profile)
     loaded, version = store.load_profile("u1")
     assert loaded == profile and isinstance(version, int)
+
+
+def indexes(db, table):
+    return sorted(tuple(column for _, _, column in db.execute(f"PRAGMA index_info({name})"))
+                  for _, name, *_ in db.execute(f"PRAGMA index_list({table})") if not name.startswith("sqlite_"))
+
+
+def test_template_indexes_the_messages_as_the_reference_log_does():
+    reference = sqlite3.connect(":memory:")
+    SQLiteConversationLog(reference, "bot")
+    assert indexes(migrated(), "messages") == indexes(reference, "kinmem_messages")

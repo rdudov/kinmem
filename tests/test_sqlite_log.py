@@ -1,4 +1,4 @@
-"""The reference log's writes are atomic in every connection mode it accepts."""
+"""The reference log's writes are atomic in every connection mode it accepts; its lookups read bounded ranges."""
 
 import sqlite3
 import sys
@@ -212,3 +212,30 @@ def test_a_failed_write_inside_the_callers_transaction_leaves_it_open(mode):
     db.execute("COMMIT")
     assert counts_of(db) == 1
     assert store.load_profile("u")[0] == {"records": []}
+
+
+def steps(db, call):
+    """SQLite virtual-machine steps the call executes: the work of its query, whatever the clock says."""
+    count = [0]
+    def tick():
+        count[0] += 1
+    db.set_progress_handler(tick, 1)
+    try:
+        return call(), count[0]
+    finally:
+        db.set_progress_handler(None, 0)
+
+
+def test_the_messages_before_one_cost_the_same_on_any_history_length():
+    work = {}
+    for length in (200, 4000):
+        db = sqlite3.connect(":memory:")
+        log = SQLiteConversationLog(db, "bot")
+        for n in range(length):   # two users interleaved; the oldest message of u is the target
+            for user in ("u", "v"):
+                log.append(user, "user", f"{user} {n}")
+        ids = [row[0] for row in db.execute("SELECT id FROM kinmem_messages WHERE user_id='u' ORDER BY id")]
+        for name, target in (("old", ids[10]), ("new", ids[-1])):
+            rows, work[length, name] = steps(db, lambda: log.get_messages_before("u", target, 4))
+            assert [row["id"] for row in rows] == ids[ids.index(target) - 4:ids.index(target)][::-1]
+    assert work[200, "old"] == work[4000, "old"] and work[200, "new"] == work[4000, "new"]

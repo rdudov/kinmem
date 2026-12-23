@@ -480,7 +480,9 @@ plus `keywords`. Messages holding a persisted file block may be left out of sear
 `get_recent_messages`; Kinmem drops them anyway. `get_messages_before` returns the user's
 `limit` messages stored before `message_id` (smaller `id`), summarized or not, newest first:
 the search phrases of a message are picked from them, so a message indexed later, from an old
-summary, gets the same model input as when it arrived.
+summary, gets the same model input as when it arrived. Serve it from an index on
+(`assistant_id`, `user_id`, `id`), so it reads `limit` rows, not the user's whole history
+(the schema templates and the reference log create one).
 
 ### `BatchQueue`
 

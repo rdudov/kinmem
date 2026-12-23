@@ -16,6 +16,7 @@ ALTER TABLE messages
     ADD COLUMN IF NOT EXISTS aggregate_id bigint,                                 -- Kinmem: the summary covering it
     ADD COLUMN IF NOT EXISTS keywords text NOT NULL DEFAULT '';                   -- Kinmem: search phrases, one per line
 CREATE INDEX IF NOT EXISTS messages_kinmem_unsummarized ON messages (assistant_id, user_id, aggregate_id);
+CREATE INDEX IF NOT EXISTS messages_kinmem_order ON messages (assistant_id, user_id, id);        -- the messages before one
 
 -- 2. Summaries (L1), written by your save_l1_batch. `id` is unique across users.
 CREATE TABLE IF NOT EXISTS kinmem_summaries (
