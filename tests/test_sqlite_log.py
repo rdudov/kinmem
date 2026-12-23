@@ -135,16 +135,28 @@ def _finish(log, store):
                                   lambda: store.save_profile("u", {"records": [], "step": "new"}, version))
 
 
+def _summarize_note(log, store):
+    row, = log.get_messages_without_aggregate("u")
+    return log.save_l1_batch("u", "Summary 1", [row], None, False, update_memory=True, previous_originals=[])
+
+
+# Each write, with what must be committed before the reader takes its lock and the statements
+# the write must reach before its own COMMIT fails.
 WRITES = {
-    "append": lambda log, store: log.append("u", "user", "Write whose commit fails"),
-    "save_l1_batch": lambda log, store: summarize(log, 1),
-    "save_message_keywords": lambda log, store: log.save_message_keywords("u", 1, "failed keywords"),
-    "defer_query_memory_batch": lambda log, store: log.defer_query_memory_batch(
-        "u", log.next_query_memory_batch("u")[0]["token"]),
-    "finish_query_memory_batch": _finish,
-    "save_profile": lambda log, store: store.save_profile("u", {"records": [], "step": "new"},
-                                                          store.load_profile("u")[1]),
-    "create_profile": lambda log, store: store.create_profile("v", {"records": []}),
+    "append": (None, lambda log, store: log.append("u", "user", "Write whose commit fails"),
+               ["INSERT INTO kinmem_messages"]),
+    "save_l1_batch": (lambda log, store: log.append("u", "user", "Note 1"), _summarize_note,
+                      ["INSERT INTO kinmem_summaries", "UPDATE kinmem_messages", "INSERT INTO kinmem_batches"]),
+    "save_message_keywords": (None, lambda log, store: log.save_message_keywords("u", 1, "failed keywords"),
+                              ["UPDATE kinmem_messages"]),
+    "defer_query_memory_batch": (None, lambda log, store: log.defer_query_memory_batch(
+        "u", log.next_query_memory_batch("u")[0]["token"]), ["UPDATE kinmem_batches"]),
+    "finish_query_memory_batch": (None, _finish, ["UPDATE kinmem_profiles", "DELETE FROM kinmem_batches"]),
+    "save_profile": (None, lambda log, store: store.save_profile("u", {"records": [], "step": "new"},
+                                                                 store.load_profile("u")[1]),
+                     ["UPDATE kinmem_profiles"]),
+    "create_profile": (None, lambda log, store: store.create_profile("v", {"records": []}),
+                       ["INSERT INTO kinmem_profiles"]),
 }
 
 
@@ -154,15 +166,25 @@ def dump(db):
 
 
 @modes
-@pytest.mark.parametrize("write", WRITES.values(), ids=WRITES.keys())
-def test_a_failed_commit_rolls_back_and_the_next_write_survives_reopening(tmp_path, mode, write):
+@pytest.mark.parametrize("setup, write, reaches", WRITES.values(), ids=WRITES.keys())
+def test_a_failed_commit_rolls_back_and_the_next_write_survives_reopening(tmp_path, mode, setup, write, reaches):
     path, db, log, store = _ready(tmp_path, mode)
+    if setup:
+        setup(log, store)
     before = dump(db)
     reader = sqlite3.connect(path, isolation_level=None)
     reader.execute("BEGIN")
     reader.execute("SELECT COUNT(*) FROM kinmem_messages").fetchone()   # holds a shared lock
+    statements = []
+    db.set_trace_callback(statements.append)
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         write(log, store)
+    db.set_trace_callback(None)
+    # The lock failed this write's own COMMIT, after its writes, and the helper rolled it back.
+    assert statements[-2:] == ["COMMIT", "ROLLBACK"]
+    begin = max(i for i, sql in enumerate(statements) if sql.startswith("BEGIN"))
+    body = [" ".join(sql.split()) for sql in statements[begin + 1:-2]]
+    assert all(any(sql.startswith(prefix) for sql in body) for prefix in reaches), body
     assert not db.in_transaction
     reader.execute("ROLLBACK")
     reader.close()
