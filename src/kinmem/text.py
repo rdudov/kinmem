@@ -33,6 +33,22 @@ PERSISTED_FILE_BLOCK = re.compile(
     re.escape(FILE_START) + r"([^\]\n]+)\]\n(.*?)\n\[END FILE \1\]", re.S,
 )
 
+def authored_text(content: str) -> tuple[str, bool]:
+    """The text a person wrote in a stored message, without persisted file blocks.
+
+    Each closed file block becomes an `[attachment omitted]` marker (a message of markers only
+    becomes empty); the text is cut at an unclosed block. Returns the text and whether a block
+    was unclosed.
+    """
+    content = content or ""
+    text = PERSISTED_FILE_BLOCK.sub("\n[attachment omitted]\n", content)
+    # Omission markers alone are not something the person wrote.
+    if text != content and not PERSISTED_FILE_BLOCK.sub("", content).strip():
+        text = ""
+    text, unclosed_file, _ = text.partition(FILE_START)
+    return text.strip(), bool(unclosed_file)
+
+
 EMBEDDED_IMAGE_DATA_PATTERN = re.compile(
     r"data:image/([a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=\r\n]+)",
     flags=re.IGNORECASE,

@@ -25,7 +25,11 @@ every breaking change is listed here.
   `seconds(per_call)`); every received reply is kept in `progress` so an interrupted load
   continues without repeating a request. A step whose reply stays unusable after one retry
   stops the load with `RuntimeError` and stores no profile (the benchmark seed skipped it). `create_profile` is documented as storing only the
-  given JSON.
+  given JSON. The profile is stored only when every user message is covered by a usable reply
+  of every step: a reply of the wrong shape for its step (`{}` too) is asked again and never
+  kept in `progress`, a kept one is checked again when reused, and the history is read whole
+  through the summaries, so a message with a file attachment keeps its text
+  (`kinmem.text.authored_text`, shared with the profile writer).
 - `ContextCompressor(..., events=)`: event `("memory.l1", "backlog")`.
 
 - The reply context out of the box: `ContextAssembler(compressor).assemble(user_id, message,

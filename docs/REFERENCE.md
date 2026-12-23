@@ -308,7 +308,11 @@ profile from the user's own messages (`memory_backfill_discovery`, `memory_backf
 `memory_backfill_tracks`, all `SERVICE`), stores it with `create_profile` and returns it.
 None, with nothing stored, when the history gives no records or no core record. Raises
 `ValueError` if the user already has a profile and `RuntimeError`, with no profile stored, if
-a summary was not stored or a model reply stayed unusable after one retry.
+a summary was not stored or a model reply stayed unusable after one retry. The profile is
+stored only when every user message is covered by a usable reply of every step: the history is
+read whole (every summary's rows and the unsummarized ones, file blocks replaced by
+`[attachment omitted]`, the person's text around them kept), and a reply of the wrong shape for
+its step (see [model calls](#model-calls-by-purpose)) is unusable, is asked again and is never kept.
 `plan` counts the calls without making any: `BootstrapPlan(backlog_messages, summary_calls,
 user_messages, user_chars, discovery_calls, merge_calls, story_calls, concurrency)`,
 `.model_calls`, `.seconds(per_call=10.0)`. `summary_calls` and `discovery_calls` are exact,
@@ -731,9 +735,9 @@ more than the model class. "JSON" replies may be bare or inside one Markdown cod
 | `memory_query_select` | `SERVICE` | read: choose records and events | `synthesis.synthesize` | 1,800 | yes | `{"record_ids": [...], "histories": [{"track_id": "t01", "event_ids": [...]}], "archive_topic_ids": [...]}` (the last only when the profile has an archive). Unusable: `path="raw"`. |
 | `memory_archive_select` | `SERVICE` | read: rows from requested archive topics | `synthesis._select_archived` | 1,800 | yes | `{"record_ids": [...], "histories": [...]}`. Failure: `fallback_reason="archive:..."`. |
 | `memory_raw_compact` | `READER` | read: a note from search hits | `synthesis.synthesize` | 5,096 | no | A short plain-text note citing `db:<id>`. Empty: `fallback_reason="raw_compaction:..."`. |
-| `memory_backfill_discovery` | `SERVICE` | initial load: facts and events from ≤40,000 characters of user messages | `bootstrap.ProfileBootstrap.run` | 6,000 | no | `{"facts": [...], "events": [...]}`. Unusable: asked once more, then the load stops (`RuntimeError`). |
-| `memory_backfill_records` | `SERVICE` | initial load: merge one section's facts into records | `bootstrap.ProfileBootstrap.run` | 4,000 | no | `{"records": [...]}`. Unusable: asked once more, then the load stops (`RuntimeError`). |
-| `memory_backfill_tracks` | `SERVICE` | initial load: cluster event topics into stories | `bootstrap.ProfileBootstrap.run` | 4,000 | no | `{"tracks": [...]}`. Unusable: asked once more, then the load stops (`RuntimeError`). |
+| `memory_backfill_discovery` | `SERVICE` | initial load: facts and events from ≤40,000 characters of user messages | `bootstrap.ProfileBootstrap.run` | 6,000 | no | `{"facts": [...], "events": [...]}`, items objects. Any other shape, `{}` included, is unusable: asked once more, then the load stops (`RuntimeError`); empty lists are valid. |
+| `memory_backfill_records` | `SERVICE` | initial load: merge one section's facts into records | `bootstrap.ProfileBootstrap.run` | 4,000 | no | `{"records": [...]}`, items objects. Any other shape, `{}` included, is unusable: asked once more, then the load stops (`RuntimeError`); empty lists are valid. |
+| `memory_backfill_tracks` | `SERVICE` | initial load: cluster event topics into stories | `bootstrap.ProfileBootstrap.run` | 4,000 | no | `{"tracks": [...]}`, items objects. Any other shape, `{}` included, is unusable: asked once more, then the load stops (`RuntimeError`); empty lists are valid. |
 | `search_keywords` | `SERVICE` | reply context: search phrases, and the keyword index of a user message | `search.search_phrases` (`ContextAssembler.assemble`, `index_message`) | 256 | yes | `{"main_topic": "...", "keywords": [...], "keywords_alt": [...]}`. Unusable: no search, an empty index. |
 
 The scripted gateways in [`examples/quickstart.py`](../examples/quickstart.py) and

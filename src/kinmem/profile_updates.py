@@ -3,7 +3,7 @@
 from copy import deepcopy
 from datetime import date
 
-from .text import FILE_START, MEMORY_END, MEMORY_START, PERSISTED_FILE_BLOCK, redact_embedded_image_data
+from .text import MEMORY_END, MEMORY_START, authored_text, redact_embedded_image_data
 
 
 MAX_RECORD_TEXT_CHARS = 500
@@ -114,13 +114,7 @@ def update_input(rows, previous=()):
             observed = date.fromisoformat((row["timestamp"] or "")[:10]).isoformat()
         except ValueError:
             observed = None
-        content = row["content"] or ""
-        text = PERSISTED_FILE_BLOCK.sub("\n[attachment omitted]\n", content)
-        # Omission markers alone cannot support an edit.
-        if text != content and not PERSISTED_FILE_BLOCK.sub("", content).strip():
-            text = ""
-        text, unclosed_file, _ = text.partition(FILE_START)
-        text = text.strip()
+        text, unclosed_file = authored_text(row["content"])
         text, inline_images = redact_embedded_image_data(text)
         size = len(text.encode())
         complete = size <= min(remaining, 16_000) and not inline_images

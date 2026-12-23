@@ -25,9 +25,35 @@ never does) and
 5. fits the profile into the active-profile budget (middle events, then the oldest non-core
    records are dropped) and stores it with `store.create_profile`.
 
-Steps 2-4 use model class `SERVICE` at temperature 0; an unparsable reply is asked once more.
-If the second reply is unusable too, the run stops with RuntimeError and stores no profile: a
-profile without that part of the history would be final, as `run` builds only the first one.
+Steps 2-4 use model class `SERVICE` at temperature 0.
+
+The rule: the profile is stored only if every user message of the history is covered by a usable
+reply of every step; otherwise the load stays unfinished and can be resumed. `run` builds only
+the first profile, so a profile missing part of the history would be final. The paths a message
+could miss the profile by, and how each is closed:
+
+- selection: the history is read whole, every row of every summary plus the unsummarized rows
+  (`get_l1_aggregates`, `get_messages_by_aggregate_id`, `get_messages_without_aggregate`), not
+  through `get_recent_messages`, which may leave out messages with a file block. A message's
+  text is what the person wrote (`kinmem.text.authored_text`): a file block becomes
+  `[attachment omitted]`, the text around it stays; a message of file blocks only, an empty one
+  and a `memory_context_only` one have nothing of the user's to learn from;
+- batching: every selected message is in exactly one discovery batch, a long one alone;
+- replies: a reply is usable when it is one JSON object of the step's shape: discovery
+  `{"facts": [...], "events": [...]}`, merging `{"records": [...]}`, stories `{"tracks": [...]}`,
+  every item an object and its `source_ids`, `facts`, `topics` and `aliases`, where given,
+  lists (`topics` of strings). Explicitly empty lists are a valid reply (nothing substantial).
+  Any other reply is asked once more; if that one is unusable too, the run stops with
+  RuntimeError and stores no profile;
+- progress: only usable replies are kept, and a kept reply is checked again when it is reused
+  (one saved by an older version may not be); an unusable one is asked anew;
+- retries and failures: a failed or unusable request leaves the replies received before it
+  kept and the profile unstored, so the next run sends only what is missing.
+
+Within a usable reply the model decides what is substantial: an item without a known section,
+a date, a source in its batch or enough text is not a fact, a fact no record names is merged
+away. `fit_profile` then drops middle story events and the oldest non-core records only when
+the profile is over the active-profile budget.
 
 Cost and time. `plan` counts the calls before any is made: `summary_calls` (step 1) and
 `discovery_calls` (step 2) exactly, `merge_calls` as 14 (one per section, exact when no section
@@ -42,8 +68,7 @@ a call, with short messages (100 and 400 characters); 163 and 8 (30 minutes) at 
 already kept up with needs no summary calls.
 
 Resuming. Summaries are stored as they are made, so a run after a failure continues with the
-backlog that is left. Every usable reply of steps 2-4 (an empty list of facts is one) is put
-in `progress["replies"]`, keyed
+backlog that is left. Every usable reply of steps 2-4 is put in `progress["replies"]`, keyed
 by a digest of its request, and `save_progress(progress)` is called after each; pass the saved
 `progress` to the next run and no request whose reply was received is sent again. A message
 that arrived in between changes only the requests that contain it.
@@ -66,11 +91,12 @@ from typing import Callable, Optional
 from .contracts import SERVICE, ModelCall
 from .l1 import ContextCompressor
 from .synthesis import QueryMemorySynthesizer
+from .text import authored_text
 
 logger = logging.getLogger(__name__)
 
-# Enough for any one user's history through SearchableLog.get_recent_messages.
-_ALL_MESSAGES = 2**31 - 1
+# Enough for all of one user's summaries through SearchableLog.get_l1_aggregates.
+_ALL_SUMMARIES = 2**31 - 1
 
 SECTIONS = [
     "identity", "family", "relationships", "work", "health", "hobbies",
@@ -166,6 +192,33 @@ def parse_json_object(text: str) -> dict:
     return value
 
 
+def _items(payload: dict, key: str, lists: tuple[str, ...]) -> None:
+    items = payload.get(key)
+    if not isinstance(items, list):
+        raise ValueError(f"no {key} list")
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError(f"an item of {key} is not an object")
+        for field in lists:
+            if item.get(field) is not None and not isinstance(item[field], list):
+                raise ValueError(f"{field} of an item of {key} is not a list")
+
+
+def check_discovery(payload: dict) -> None:
+    _items(payload, "facts", ("source_ids",))
+    _items(payload, "events", ("source_ids",))
+
+
+def check_records(payload: dict) -> None:
+    _items(payload, "records", ("facts",))
+
+
+def check_tracks(payload: dict) -> None:
+    _items(payload, "tracks", ("topics", "aliases"))
+    if any(not isinstance(topic, str) for track in payload["tracks"] for topic in track.get("topics") or []):
+        raise ValueError("a topic of a track is not a string")
+
+
 def batch_messages(messages: list[dict], batch_chars: int) -> list[list[dict]]:
     batches, current, size = [], [], 0
     for message in messages:
@@ -191,11 +244,18 @@ class _Seeder:
         self.progress, self.save_progress = progress, save_progress
         self.calls = 0
 
-    async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int) -> dict:
+    async def ask(self, prompt: str, system_prompt: str, purpose: str, max_tokens: int,
+                  check: Callable[[dict], None]) -> dict:
+        """The usable reply to this request; `check` raises ValueError for a reply of the wrong shape."""
         # A reply already received for exactly this request (an earlier, interrupted run) is reused.
         key = hashlib.sha256(json.dumps([purpose, system_prompt, prompt, max_tokens]).encode()).hexdigest()
         if key in self.replies:
-            return self.replies[key]
+            try:
+                check(self.replies[key])
+                return self.replies[key]
+            except ValueError as exc:
+                logger.warning("unusable saved reply (%s): %s; asking again", purpose, exc)
+                del self.replies[key]
         for attempt in (1, 2):
             self.calls += 1
             reply = await self.gateway.complete(ModelCall(
@@ -203,6 +263,7 @@ class _Seeder:
                 max_tokens=max_tokens, temperature=0.0, user_id=self.user_id))
             try:
                 payload = parse_json_object(reply.content)
+                check(payload)
             except (ValueError, json.JSONDecodeError) as exc:
                 logger.warning("unusable reply (%s, attempt %s): %s", purpose, attempt, exc)
                 continue
@@ -229,7 +290,8 @@ class _Seeder:
             allowed = {message["id"] for message in batch}
             async with semaphore:
                 payload = await self.ask(json.dumps({"messages": batch}, ensure_ascii=False), DISCOVERY_PROMPT,
-                                         "memory_backfill_discovery", self.settings.discovery_max_tokens)
+                                         "memory_backfill_discovery", self.settings.discovery_max_tokens,
+                                         check_discovery)
             facts.extend(self._facts(payload.get("facts"), allowed))
             events.extend(self._events(payload.get("events"), allowed))
 
@@ -293,7 +355,7 @@ class _Seeder:
                 payload = await self.ask(json.dumps({"section": section, "facts": [
                     {"n": n, "subject": f["subject"], "field": f["field"], "value": f["value"],
                      "status": f["status"], "date": f["dates"][0]} for n, f in enumerate(chunk)]},
-                    ensure_ascii=False), RECORDS_PROMPT, "memory_backfill_records", 4_000)
+                    ensure_ascii=False), RECORDS_PROMPT, "memory_backfill_records", 4_000, check_records)
                 for item in payload.get("records") or []:
                     if not isinstance(item, dict):
                         continue
@@ -323,7 +385,8 @@ class _Seeder:
         ordered = sorted(topics, key=lambda topic: (-len(topics[topic]), topic))
         payload = await self.ask(json.dumps({"topics": [{"topic": t, "events": len(topics[t])} for t in ordered]},
                                             ensure_ascii=False),
-                                 tracks_prompt(self.settings.max_tracks), "memory_backfill_tracks", 4_000)
+                                 tracks_prompt(self.settings.max_tracks), "memory_backfill_tracks", 4_000,
+                                 check_tracks)
         tracks, used = [], set()
         for item in payload.get("tracks") or []:
             if not isinstance(item, dict):
@@ -353,7 +416,8 @@ class _Seeder:
 class ProfileBootstrap:
     """Build a user's first profile from the log, on the host's compressor and profile store.
 
-    `compressor` is the host's ContextCompressor (its log must implement SearchableLog);
+    `compressor` is the host's ContextCompressor (its log must implement SearchableLog, of which
+    the load uses `get_l1_aggregates`);
     `store` is the ProfileStore with `create_profile` (`SQLiteProfileStore` has it).
     """
 
@@ -386,11 +450,23 @@ class ProfileBootstrap:
             chunk, chars = end, chars + more
         return chunk
 
+    def _history(self, user_id: str) -> list[dict]:
+        """Every row of the user's log, oldest first, file blocks included."""
+        # Unsummarized rows first: a row summarized in between then shows up twice, never not at all.
+        rows = {row["id"]: row for row in self.log.get_messages_without_aggregate(user_id)}
+        for summary in self.log.get_l1_aggregates(user_id, _ALL_SUMMARIES):
+            rows.update((row["id"], row) for row in self.log.get_messages_by_aggregate_id(summary["id"]))
+        return sorted(rows.values(), key=lambda row: (str(row["timestamp"]), row["id"]))
+
     def _user_messages(self, user_id: str) -> list[dict]:
-        rows = reversed(self.log.get_recent_messages(user_id, _ALL_MESSAGES))
-        return [{"id": f"db:{row['id']}", "date": str(row["timestamp"])[:10], "text": row["content"]}
-                for row in rows
-                if row["role"] == "user" and row["content"] and not row.get("memory_context_only")]
+        messages = []
+        for row in self._history(user_id):
+            if row["role"] != "user" or row.get("memory_context_only"):
+                continue
+            text, _unclosed = authored_text(row["content"])
+            if text:
+                messages.append({"id": f"db:{row['id']}", "date": str(row["timestamp"])[:10], "text": text})
+        return messages
 
     def plan(self, user_id: str) -> BootstrapPlan:
         user_id = str(user_id)
