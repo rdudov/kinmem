@@ -7,6 +7,14 @@ every breaking change is listed here.
 
 ### Added
 
+- Schema templates for an existing chat database, `docs/schema/postgresql.sql` and
+  `docs/schema/sqlite.sql`: the message columns, the summaries and queue tables and the
+  `kinmem_*` tables. The SQLite template creates exactly the reference stores' tables.
+- The documentation describes the reply context of `ContextAssembler` as the main path, the
+  initial load, when the write path does work (on most calls it does nothing), where each part
+  of memory is stored, and that a message must be stored before it is passed to the write path.
+  `docs/BENCHMARK.md` keeps the chart only, without the whole-run input column.
+
 - The initial load: `ProfileBootstrap(compressor, store).run(user_id)` builds a user's first
   profile from the whole conversation already in the log and stores it with `create_profile`,
   the way the benchmarked `ours` was seeded (moved from `benchmark/bench/systems/seed.py`, same

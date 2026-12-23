@@ -14,7 +14,9 @@ the IDs of the messages behind it.
 Your application keeps the chat and the model provider. Kinmem plugs in at two points:
 **after a turn** it updates memory, **before a reply** it builds the reply model's context:
 recent turns, summaries of older ones, a search of the user's own conversation and the
-memory block.
+memory block. Kinmem keeps no copy of the conversation: the messages stay in your database,
+and what Kinmem derives from them (summaries, a queue, profiles) goes into tables beside them
+([Storage](docs/STORAGE.md)).
 
 **Python 3.11+ · MIT · Alpha · No runtime dependencies (ready provider adapters: optional `aiohttp`)**
 
@@ -47,11 +49,14 @@ def after_turn(user_id: str, turn: list[dict]) -> None:
   of `content`). A message without it, with an id your log does not hold, or with another text
   than its row raises `kinmem.TurnNotLogged` at the call, and nothing is done. Kinmem reads the
   older unsummarized turns from your log.
-- **It does**: when the recent window (8–15 exchanges) overflows, it summarizes the oldest
-  exchanges and stores the summary through your `log.save_l1_batch`, which also queues the
-  message IDs. Then, on every call, `update_from_compression` takes the oldest queued batch,
-  asks a model for profile edits, validates them and writes the profile in the same
-  transaction that removes the batch.
+- **It does**, on **most calls, nothing**: Kinmem keeps the recent window (8–15 exchanges, up
+  to 20,000 characters) verbatim. Only when it overflows are the oldest exchanges summarized
+  and stored through your `log.save_l1_batch`, which also queues their message IDs; the
+  profile writer then turns that batch into profile edits. With chat-length messages that is
+  the first time after 10–15 exchanges, then on one call in three, about three exchanges at a
+  time; only messages of thousands of characters overflow it on nearly every turn. The other
+  calls read the unsummarized rows from your log and, unless a queued batch is due for a
+  retry, call no model.
 - **Memory starts** when the user has a first profile. For a user with a history in your
   log, `await ProfileBootstrap(compressor, profile_store).run(user_id)` builds it from the
   whole history (its `plan` counts the model calls first; a long history takes minutes to
@@ -59,7 +64,8 @@ def after_turn(user_id: str, turn: list[dict]) -> None:
   yourself (`SQLiteProfileStore.create_profile`, see [`quickstart.py`](examples/quickstart.py)).
   Until then turns are summarized but nothing is queued.
 - **You get** nothing back. The result is in your database: a new summary, an updated
-  profile. A failed batch is retried; its third failure drops it, with a log line and an event.
+  profile ([Mechanism](docs/MECHANISM.md#write-after-a-turn) has the steps and what happens
+  when a model call fails).
 
 ## Build the reply context
 
@@ -85,10 +91,10 @@ async def reply_context(user_id: str, message: dict, committed_history: list[dic
 - **You get** a `ReplyContext`: `text` (memory block, then summaries), `recent` (the turns to
   show whole), the `memory` result with `provenance`, the search `hits` and `source_ids`.
 
-An application that builds its own context can still call
-`compressor.prepare_context(...)` and `stores.for_user(user_id).synthesize(message, user_id)`;
-`synthesize` takes your own search hits as `raw_fragments` if you have them, and reads only
-the profile without them.
+**Advanced**: an application that must build its own context can call the parts,
+`compressor.prepare_context(...)` and `stores.for_user(user_id).synthesize(message, user_id)`
+([Integration, step 7](docs/INTEGRATION.md#7-build-the-reply-context)). It then has to do
+the search and the layout the benchmark measured itself.
 
 The stages use **different models, not one strong model for everything**: a fast model
 chooses what to recall (`gemini-3.1-flash-lite`), a cheap reasoning model summarizes and
@@ -139,11 +145,13 @@ implement `ModelGateway` yourself: one `async complete(call) -> ModelReply` meth
 
 ## Benchmark
 
+![Answer quality and answer-model input per probe of seven memory approaches](docs/benchmark.svg)
+
 On one synthetic year of chat (1,396 messages, 80 probes), averaged over its English and
 Russian versions and two judges, reading the entire history scored **86.4%** and Kinmem
 **77.3%**, ahead of full-text search (62.0%) and vector search (61.3%). The answer model read
 **17.8× fewer** input tokens with Kinmem; counting its writing and recall, Kinmem used more
-input over the whole run. [Table and chart](docs/BENCHMARK.md) ·
+input over the whole run. [What was measured](docs/BENCHMARK.md) ·
 [method and data](benchmark/METHOD.md).
 
 ## Alpha
@@ -153,8 +161,8 @@ input over the whole run. [Table and chart](docs/BENCHMARK.md) ·
 - Profiles hold personal data in plain text in your database. Kinmem provides no
   authentication, encryption, retention schedule or deletion workflow
   ([Storage](docs/STORAGE.md#delete-a-users-data), [Security](SECURITY.md)).
-- A batch that keeps failing is dropped and its facts are lost from the profile; a full
-  profile drops every new batch until space is made. Watch the `dropped` event.
+- A profile batch that keeps failing is dropped and its facts are lost from the profile; a
+  full profile drops every new batch until space is made. Watch the `dropped` event.
 - The library sets no end-to-end deadline on a read; wrap `synthesize` yourself.
 - Tested on Linux.
 

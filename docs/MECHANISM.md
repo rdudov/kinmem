@@ -1,9 +1,12 @@
 # How Kinmem works
 
-Kinmem has two paths. **Write** runs after each committed turn, off the reply path: old turns
-become summaries, and the summarized messages update the user's profile. **Read** runs before
-a reply: a few model calls choose what the profile and the search hits say about the current
-message, and code renders it into one bounded block with source references.
+Kinmem has two paths. **Write** is called after each turn, off the reply path, but does work
+only when the recent window overflows: then the oldest turns become a summary, and the
+summarized messages update the user's profile. On most turns the call finds nothing to
+summarize and makes no model call ([below](#when-write-does-something)). **Read** runs before
+a reply: Kinmem searches the user's conversation, a few model calls choose what the profile
+and the search hits say about the current message, and code renders it into one bounded
+block with source references.
 
 Each step names the method you call or the library calls, the `purpose` of its model call, the
 [model class](MODELS.md) and the module. The [Reference](REFERENCE.md) has the exact
@@ -13,11 +16,27 @@ signatures; [Storage](STORAGE.md) has the tables.
 
 | View | What it tells the assistant | Where it lives |
 | --- | --- | --- |
-| Messages | The exact words, speaker, reply and date | Your chat table |
+| Messages | The exact words, speaker, reply and date | Your chat table, with four columns Kinmem uses |
 | Summaries | What happened in an older stretch of the chat | Your summaries table |
-| Records ("cards") | The current answer to a recurring question, with dates and message IDs | Profile `records` |
-| Stories | How a thread developed: decisions, reversals, outcomes | Profile `tracks`, dated events |
-| Archive | Older records and events, found by topic title | Archive topics |
+| Records ("cards") | The current answer to a recurring question, with dates and message IDs | `records` of the profile row in `kinmem_profiles` |
+| Stories | How a thread developed: decisions, reversals, outcomes | `tracks` of the same profile row, dated events |
+| Archive | Older records and events, found by topic title | `kinmem_archive_topics` (and replaced story events in `kinmem_compacted_events`) |
+
+All of it lives in **your** database. Kinmem keeps no copy of the messages: it reads them
+through the log protocol you implement over your chat table. On each message row it writes
+only `aggregate_id` (the summary that covers it) and `keywords` (its search phrases); you
+write `memory_context_only` and `reply_to`. Summaries and the queue are tables you add.
+Cards, stories and the archive are stored as JSON in the `kinmem_*` tables through the
+[`ProfileStore`](REFERENCE.md#profilestore) adapter: `SQLiteProfileStore` creates them on your
+SQLite connection; for another database you create them (the
+[schema templates](schema/) have the DDL) and implement the adapter's three methods.
+[Storage](STORAGE.md) has every column.
+
+**Store each message before you call the write path.** Kinmem takes the turn as you pass it,
+but it can summarize and mark only rows your log holds, and it reads older turns from there.
+A passed message without its log id, with an id your log does not hold, or with a text that
+differs from its row is an error: `compress_context_background` raises `TurnNotLogged` at the
+call, and nothing is summarized or marked.
 
 Example: in April the user says they are moving to Porto, in May that the move fell through.
 A record says they are staying in Leeds; the story keeps why the sofa was listed. An assistant's
@@ -63,6 +82,20 @@ sequenceDiagram
         QMS->>PS: save_profile(compacted=...)
     end
 ```
+
+### When write does something
+
+Each call reads the user's unsummarized rows from your log and keeps the newest of them
+verbatim: at least `min_pairs` (8) exchanges and at most `max_pairs` (15), within 20,000
+characters minus a 10% reserve for the next message (`WindowSettings`). Nothing else happens
+until more than that is unsummarized. Then the oldest whole exchanges that no longer fit,
+at least six messages, become one summary, and the profile writer gets them as one queued
+batch. So with chat-length messages (tens to hundreds of characters) the first summary comes
+after 10–15 exchanges and later ones on about one call in three, three exchanges at a time;
+the profile can change only as often. Only messages of thousands of characters overflow the window on
+nearly every turn. The other calls make no model call, except when an earlier batch is due
+for a retry (`update_from_compression` runs on every call and returns at once when the queue
+is empty or not yet due).
 
 | # | Step | Method | `purpose` · class | Module |
 | --- | --- | --- | --- | --- |
@@ -144,15 +177,26 @@ history to delete.
 
 ## Read: before a reply
 
+`ContextAssembler.assemble` builds everything the reply model gets besides your own system
+prompt and the new message: the recent turns, the newest summaries, the search of the user's
+log and the memory block ([Integration, step 7](INTEGRATION.md#7-build-the-reply-context)).
+
 ```mermaid
 sequenceDiagram
     participant App as Your app
+    participant CA as ContextAssembler<br/>(assembly.py)
+    participant Log as Your SearchableLog
     participant QMS as QueryMemorySynthesizer<br/>(synthesis.py)
     participant GW as Your ModelGateway
     participant PS as ProfileStore
 
-    App->>App: search this user's log → raw_fragments<br/>(ContextAssembler.assemble does it itself)
-    App->>QMS: synthesize(question, user, raw_fragments, recent_fragments)
+    App->>CA: assemble(user, message, history)
+    CA->>Log: get_l1_aggregates (5 newest), prepare_context → recent window
+    CA->>GW: search_keywords · SERVICE
+    CA->>Log: save_message_keywords (the message's keyword index)
+    CA->>Log: search_messages, get_recent_messages (60)
+    Note over CA: rank hits (search.py) → raw_fragments
+    CA->>QMS: synthesize(message, user, raw_fragments, recent_fragments)
     QMS->>PS: load_profile (reparsed only if the version changed)
     QMS->>GW: memory_query_select · SERVICE (JSON schema)
     GW-->>QMS: record_ids, histories, archive_topic_ids
@@ -160,13 +204,14 @@ sequenceDiagram
         QMS->>PS: load_topics
         QMS->>GW: memory_archive_select · SERVICE
     end
-    opt fragments passed
+    opt hits or recent rows passed
         QMS->>GW: memory_raw_compact · READER
         GW-->>QMS: note citing db:IDs
     end
     Note over QMS: render records, stories, corrections<br/>and the note, build provenance
-    QMS-->>App: MemorySynthesisResult(context, path, provenance)
-    App->>App: answer model reads context as untrusted data
+    QMS-->>CA: MemorySynthesisResult(context, path, provenance)
+    CA-->>App: ReplyContext(text, recent, …)
+    App->>App: answer model reads text as untrusted data
 ```
 
 | # | Step | Method | `purpose` · class | Module |
@@ -180,8 +225,10 @@ sequenceDiagram
 
 Models only choose IDs and write the note; the facts in the block are the stored text, rendered
 by code. If the selector fails, the result has `path="raw"` and contains only corrections
-related to the hits, or nothing: the hits themselves are not added. If the archive or reader
-step fails, the block keeps the profile part and `fallback_reason` says what was skipped.
+related to the hits, or nothing: `synthesize` does not add the hits themselves. When the
+memory block comes back empty, or the user has no profile yet, `assemble` puts the six best
+search hits in its place. If the archive or reader step fails, the block keeps the profile
+part and `fallback_reason` says what was skipped.
 
 ## Limits
 

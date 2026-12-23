@@ -1,4 +1,4 @@
 include CHANGELOG.md CONTRIBUTING.md SECURITY.md
-recursive-include docs *.md *.svg
+recursive-include docs *.md *.svg *.sql
 recursive-include examples *.py
 recursive-include tests *.py

@@ -26,8 +26,13 @@ implements steps 1 and 2.
 - Add `memory_context_only`, `reply_to`, `aggregate_id` and `keywords` (text, the keyword
   index) to your message rows.
 - Add a summaries table and a queue table that holds message IDs.
-- Create profiles on the same connection: `SQLiteProfileStore(connection, assistant_id)`, or
-  your own [`ProfileStore`](REFERENCE.md#profilestore) for another database.
+- Keep profiles, stories and the archive in the same database: `SQLiteProfileStore(connection,
+  assistant_id)` creates its `kinmem_*` tables on your SQLite connection; for another database
+  create those tables and implement your own [`ProfileStore`](REFERENCE.md#profilestore).
+
+[`docs/schema/postgresql.sql`](schema/postgresql.sql) and
+[`docs/schema/sqlite.sql`](schema/sqlite.sql) are migration templates for all of it: rename
+`messages` and the key columns to yours and run them once.
 
 ## 2. Implement the log and the queue
 
@@ -48,11 +53,16 @@ service (the example uses 300 seconds).
 
 ## 3. Create profiles
 
-Memory starts for a user when your application gives them a first profile. Kinmem does not
-do it on its own.
+Memory starts for a user when your application gives them a first profile; Kinmem does not
+create one on its own. The write path (step 6) reads the user's unsummarized history from your
+log and summarizes it, but it learns facts for the profile only from the turns summarized after
+the profile exists.
 
-**A user with a history already in your log**: run the initial load once, after the steps
-above (it needs the log, the store and a gateway; see step 5 for `compressor`):
+**A user with a history already in your log** (you add Kinmem to a running chat, or import a
+conversation): run the initial load once per user, after the steps above (it needs the log,
+the store and a gateway; see step 5 for `compressor`). Without it, everything said before the
+profile is missing from memory, and a long unsummarized history is summarized only one small
+piece per turn (event `("memory.l1", "backlog")`).
 
 ```python
 # Fragment
@@ -66,21 +76,27 @@ profile = await bootstrap.run(user_id)         # stores the profile; None if not
 
 It summarizes the unsummarized history (one `WRITER` call per 20 messages, or per 20,000
 characters of long messages) and builds the profile from the user's own messages with cheap
-`SERVICE` calls (one per 40,000 characters, then one per section and per 60 facts of it,
-usually 15). **It takes time**: about 100
-summary calls and 20 minutes at 10 s a call for 2,000 short messages, hours for very long
-histories. While it runs, background compression of that user waits and replies do not
+`SERVICE` calls (one per 40,000 characters of them, then one per profile section and per 60
+facts of it, usually 14, and one for stories). **It takes time**, so run it as a job, not in a
+request. `plan` gives the exact count for your data; for 2,000 messages:
+
+| Message lengths (user / reply, characters) | Summary calls | Discovery calls | All calls | At 10 s a call |
+| --- | ---: | ---: | ---: | ---: |
+| 100 / 400 | 98 | 3 | 116 | 19 min |
+| 300 / 3,000 | 163 | 8 | 186 | 30 min |
+| 2,000 / 8,000 | 489 | 50 | 554 | 86 min |
+
+10 s a call is an assumption, not a measurement: summaries run one after another, discovery
+four at a time. While it runs, background compression of that user waits and replies do not
 summarize on their path. A failed run (an exception, or `RuntimeError` when a reply stayed
 unusable after one retry) stores no profile and continues where it stopped: summaries stay
 stored, and pass the `progress` your `save_progress` last saved so no received reply is
 requested again.
-Without the initial load, a long history is summarized one turn-sized piece per call (event
-`("memory.l1", "backlog")`) and learned only from the turns after the profile is created.
 
 **A new user**, or one who should start empty: store a first profile yourself, for example
 from a short introduction the user confirmed (see `create_profile` in
 [`quickstart.py`](../examples/quickstart.py)). `create_profile` only stores this JSON; it does
-not read the history:
+not read the history, so it is no substitute for the initial load of a user who has one:
 
 ```python
 # Fragment: `store` is a SQLiteProfileStore, `message` a row of your log.
@@ -125,10 +141,16 @@ compressor = ContextCompressor(log, gateway, log.assistant_id, memory_stores=sto
 ## 6. Write after each turn
 
 **First store the turn in your log, then call**
-`asyncio.create_task(compressor.compress_context_background(user_id, turn))`. `turn` is that
-turn only: the user's message and the reply as the assistant saw them, each with its
+`asyncio.create_task(compressor.compress_context_background(user_id, turn))`. Storing first is
+a requirement, not advice: Kinmem summarizes and marks only rows your log holds. `turn` is
+that turn only: the user's message and the reply as the assistant saw them, each with its
 [`_memory_source`](REFERENCE.md#history-items). Kinmem reads the older unsummarized turns from
-your log and marks what it summarizes there.
+your log and marks what it summarizes there (`aggregate_id`); it never writes or edits your
+messages.
+
+Most calls do nothing beyond reading the log: a summary, and with it a profile update, comes
+only when the unsummarized turns overflow the recent window, with chat-length messages on
+about one call in three ([Mechanism](MECHANISM.md#when-write-does-something)).
 
 The call checks the turn at once, before any work is scheduled, and raises
 `kinmem.TurnNotLogged` (a `ValueError`; `reason`, `index`, `message_id`) for a wrong use;
@@ -158,15 +180,59 @@ window.
 
 ## 7. Build the reply context
 
-`await ContextAssembler(compressor).assemble(user_id, message, history)` returns the context
-the benchmarked `ours` measured: the recent turns, the five newest summaries, a search of the
-user's log that Kinmem runs itself (one fast-model call picks the phrases) and the memory
-block, as `ReplyContext.text` and `.recent`. Pass the new message as the entry of its stored
-row so it is not its own search hit and its phrases become its keyword index; with
-`ContextSettings(index_keywords=False)` no index is stored. For user messages you store
-without building a context, `index_message` indexes them with one fast-model call.
+Use `ContextAssembler`: it builds the context the benchmark measured for Kinmem, and the
+quality figures hold only for it. Putting as much of the conversation as fits into the prompt
+is not the same thing.
 
-Building the context yourself instead:
+```python
+# Fragment
+from kinmem import ContextAssembler, ContextSettings
+
+assembler = ContextAssembler(compressor, settings=ContextSettings())   # defaults: the measured recipe
+
+async def reply(user_id, message, history):
+    # `message` is the user's new message, already stored, with its `_memory_source`;
+    # `history` is the committed conversation before it, oldest first.
+    context = await assembler.assemble(user_id, message, history)
+    return context.text, context.recent
+```
+
+`ReplyContext.text` goes into the system prompt, beside your own instructions; `.recent` are
+the turns shown before the new message. In that order the reply model gets:
+
+1. **The memory block** (`(memory)`, between boundary markers, as untrusted data): records,
+   story events and archived rows chosen for this message, then a short note a model wrote from
+   the search hits and the latest messages, citing `db:<id>`. Without a profile, or when that
+   block is empty, the six best search hits instead.
+2. **The summaries** (`(compressed context)`): the five newest, oldest first
+   (`ContextSettings.summaries=5`).
+3. **The recent turns** (`.recent`): the newest messages no shown summary covers, 8–15
+   exchanges within 20,000 characters minus the new message (`WindowSettings`). If the window
+   would lose unsummarized messages, `prepare_context` summarizes them first.
+
+The search behind it: one fast-model call (`search_keywords`, `SERVICE`, ≤256 tokens) reads the
+message and the four turns before it and picks phrases; your `search_messages` returns the
+messages whose text or keyword index contains one; Kinmem ranks them and leaves out the turns
+already shown and the message itself. The reader also gets the 60 latest messages
+(`ContextSettings.recent_messages=60`).
+
+The keyword index (`ContextSettings.index_keywords=True`): the phrases picked for a user
+message are stored as its `keywords`, so later searches find it by them. When you pass the
+message to `assemble` as its stored row, this costs no extra call. A user message you store
+without building a context for it (an import, a replay) is indexed by
+`await assembler.index_message(user_id, message, history)`: one extra `SERVICE` call per
+message. `ContextAssembler(compressor, settings=ContextSettings(index_keywords=False))` stores
+nothing and makes `index_message` call no model; new messages are then found by their text
+only.
+
+With a profile, one reply costs the search call, the record selection (`memory_query_select`, `SERVICE`), an
+archive selection when archived topics apply, and the reader note (`memory_raw_compact`,
+`READER`) when there are hits or latest messages; without one, only the search call.
+
+### Advanced: build the context yourself
+
+Only if you must lay out the context differently. You then own the search and the layout,
+and the benchmark figures no longer describe what your users get.
 
 ```python
 # Fragment
@@ -181,9 +247,11 @@ async def memory_for(user_id, message, hits, recent):
     return result.context, result.provenance
 ```
 
+- Use `compressor.prepare_context(user_id, context_source, message)` for the recent window
+  and summaries.
 - Search **only** the authenticated user's log; pass the best hits first in
   [`raw_fragments`](REFERENCE.md#raw_fragments-and-recent_fragments), or leave them out to
-  read only the profile. `ContextAssembler` does this search for you.
+  read only the profile.
 - Mark forwarded or unattributed messages `memory_context_only` in both lists.
 - Remove sensitive attachments and inline binary data before passing rows. Persisted file
   excerpts are recognized in the form `[FILE CONTENT name]`, newline, body, newline,

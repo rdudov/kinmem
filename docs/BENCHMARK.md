@@ -1,31 +1,30 @@
 # Benchmark
 
 How close can memory get to reading the whole conversation, and at what cost? One synthetic
-year of chat (1,396 messages, 710 from the user) was replayed into each system from empty
-storage, and the same 80 probes were asked at three points of the year. The same answer model
-wrote every reply; two model judges scored them.
+year of chat (1,396 messages, 710 from the user) was replayed into each system, and the same
+80 probes were asked at three points of the year. The same answer model wrote every reply; two
+model judges scored them.
 
-![Seven memory approaches: score, answer input per probe and all input over the run](benchmark.svg)
-
-| Approach | Score | Answer input per probe | All input, whole run |
-| --- | ---: | ---: | ---: |
-| Entire history in the prompt | 86.4% | 117,367 | 9,389,322 |
-| **Kinmem** (profile, stories and conversation search) | **77.3%** | **6,597** | **11,032,509** |
-| SQLite full-text search | 62.0% | 6,077 | 1,519,793 |
-| Vector search over messages | 61.3% | 6,684 | 843,561 |
-| Keyword search | 59.1% | 5,612 | 1,482,607 |
-| Extracted facts with embeddings | 53.8% | 5,291 | 2,269,191 |
-| Rolling summary | 50.9% | 5,254 | 729,166 |
+![Seven memory approaches: score and answer-model input per probe](benchmark.svg)
 
 **Score** is the mean share of available points over the English and Russian versions of the
-conversation and both judges. **Answer input** is what the answer model read per probe.
-**All input** counts every input token the system used over the run: writing on every user
-turn, recall for each probe and the answers (judging excluded). Token counts come from the
-English run.
+conversation and both judges. **Answer input** is what the answer model read per probe; token
+counts come from the English run.
+
+The approaches, top to bottom: the entire history up to the probe in the prompt; Kinmem
+(profile, stories and conversation search, assembled by `ContextAssembler`); SQLite full-text
+search; vector search over messages; keyword search; extracted facts with embeddings; a
+rolling summary. All but the entire history also show the same recent window.
+
+Every system started from empty storage. Kinmem's first profile was built after the first
+three weeks of the conversation (96 messages, 48 from the user) by its initial load,
+`ProfileBootstrap`, as an application does when it enables memory for a user who already has
+a history; from then on the profile writer updated it after each summary.
 
 With Kinmem the answer model reads 17.8× fewer input tokens than with the entire history.
-Writing and recall run on [other models](MODELS.md), on every user turn and every probe, so
-over this run Kinmem's total input was larger than the entire history's.
+Kinmem's own writing and recall run on [other models](MODELS.md), on every user turn and every
+probe, so over the whole run it used more input tokens in total than the entire history did. The
+[run reports](../benchmark/results/) count tokens by phase (writing, recall, answer).
 
 The dataset, the systems, the judges, the statistics and the limits are in
 [`benchmark/METHOD.md`](../benchmark/METHOD.md).

@@ -31,12 +31,20 @@ flowchart LR
 ## What your application stores
 
 You own these tables and their schema. Use your own names; `SQLiteConversationLog` uses the
-`kinmem_` tables named above.
+`kinmem_` tables named above. Migration templates that add everything on this page to an
+existing chat database: [`schema/postgresql.sql`](schema/postgresql.sql) and
+[`schema/sqlite.sql`](schema/sqlite.sql).
 
 ### Messages: your existing chat table
 
 Kinmem needs these fields on every message row. Add the missing ones as columns of your chat
-table (or a side table keyed by message ID); do not copy messages elsewhere.
+table (or a side table keyed by message ID); do not copy messages elsewhere. Kinmem writes two
+of them, `aggregate_id` and `keywords`, and never writes or changes a message itself.
+
+**A message must be stored before it is passed to the write path.**
+`compress_context_background` checks each message of the turn against its row: a message
+without its log id (`_memory_source`), with an id your log does not hold for this user, or
+whose text differs from the row raises `TurnNotLogged`, and nothing is summarized or marked.
 
 | Field | Type | Who writes it | Meaning |
 | --- | --- | --- | --- |
@@ -145,7 +153,8 @@ JSON yourself (keeping the format) or delete and recreate the profile.
 
 ## Use your existing database
 
-Kinmem is designed to sit inside the database your chat already uses:
+Kinmem is designed to sit inside the database your chat already uses. Steps 1–3 are in the
+[PostgreSQL](schema/postgresql.sql) and [SQLite](schema/sqlite.sql) templates:
 
 1. Add `memory_context_only`, `reply_to`, `aggregate_id` and `keywords` to your message table.
 2. Add a summaries table and a queue table (shapes above).

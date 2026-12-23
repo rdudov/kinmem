@@ -140,6 +140,25 @@ def keyword_rows(messages: dict, records: dict, tracks: dict, core_ids: list[str
 
 _CONSONANTS, _VOWELS = "bdfgklmnprstvz", "aeiou"
 # Exclude real words, including offensive terms, from generated row handles.
+#
+# Where profile_handle_words.txt comes from (2,419 words, sorted, one per line): the BSD/macOS
+# word lists /usr/share/dict/{web2,web2a,propernames} (web2 and web2a are the word list of
+# Webster's Second International, 1934, whose copyright has lapsed according to their README;
+# propernames ships with them under the BSD terms) and about 40 transliterated Russian words and
+# names added by hand (mama papa kino nado dama mila lena vika dima tema kate sasha masha dasha
+# pasha misha vova kolya oleg igor ivan petr pier pierre natasha boris andrey anna vera nina lida
+# dacha vodka bistro piter moskva lobby robot lemon). Kept: every word of the handle shape
+# CVCV(C) over _CONSONANTS and _VOWELS. Rebuild, on a machine with those BSD lists:
+#
+#     words = {part for name in ("words", "propernames", "web2a")
+#              for line in open(f"/usr/share/dict/{name}", encoding="latin-1")
+#              for part in re.split(r"[^a-z]+", line.strip().lower()) if 3 <= len(part) <= 6}
+#     words |= set(EXTRA.split())        # the hand-added words above
+#     pattern = re.compile(f"^[{_CONSONANTS}][{_VOWELS}][{_CONSONANTS}][{_VOWELS}][{_CONSONANTS}]?$")
+#     keep = sorted(w for w in words if pattern.match(w))
+#
+# Linux distributions ship other word lists, so the file is kept in the package rather than
+# built at install time.
 _WORDS = frozenset((Path(__file__).with_name("profile_handle_words.txt")).read_text(encoding="utf-8").split())
 # Also avoid handles that collide with Latin transliterations of Cyrillic text.
 # U+0430 through U+044F are contiguous. U+0451 sits outside that range.
