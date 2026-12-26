@@ -155,6 +155,11 @@ safe to lose that task.
 - On a confirmed dependency failure the head pauses without spending an attempt.
   The host wakes the worker when the growing retry interval permits a probe, respecting
   any longer provider Retry-After.
+- An interruption after a model call starts for the current head puts it on a growing
+  retry interval starting at five minutes and capped at an hour. The outcome records a
+  drain time or call limit, or the queue records caller cancellation before it propagates.
+  The pause starts only if the queue still has that head and the same sources. Limits
+  between heads leave the queue schedule unchanged.
 - The writer first plans reversible archive moves when the proposal crosses 80% of the
   active limit. If a valid proposal still exceeds the limit, one bounded maintenance attempt
   can compact one eligible history. A measured reduction lets the writer reread the same
@@ -168,6 +173,12 @@ safe to lose that task.
 - The writer parses one complete JSON object with unique keys, bare or fenced. The only edit
   field repair is an extra `date` on `append_event` that exactly matches the date of its single
   exact eligible source. The full edit list still passes the normal checks before publication.
+  Compaction and eviction ranking and naming use the same JSON rule. An invalid compaction
+  reply leaves that history intact. Eviction can use age ordering and technical titles.
+
+Provider HTTP 400 and 422 are reported as `provider_config` and use its slower backoff.
+These statuses can also describe a request rejected for another reason. The adapter does
+not infer that reason from the response text.
 
 See [the integration guide](INTEGRATION.md#schedule-queue-recovery) for scheduling and
 [the reference](REFERENCE.md#events-logs-and-reason-codes) for outcomes and events.

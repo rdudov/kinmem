@@ -321,23 +321,29 @@ the after-turn path, must use the same host-owned lock before the first gateway 
 A shared database protects publication with CAS, but two independent hosts can still pay
 for the same preparation unless the host coordinates them.
 
-Inside that lock, run one bounded pass:
+Inside that lock, run one bounded pass. This example uses the default call and time limits.
+Set `max_calls` and `max_seconds` to fit the work your host expects and can afford.
 
 ```python
 profile = stores.for_user(user_id)
 if profile is not None:
-    result = await profile.drain_query_memory(
-        user_id, log, max_batches=4, max_calls=12, max_seconds=90,
-    )
+    result = await profile.drain_query_memory(user_id, log, max_batches=4)
 ```
 
-Record the outcomes and call count, and use `result.stop` to decide when to wake again.
-Use `result.queue.retry_at` on `deferred`, with periodic reconciliation as a fallback.
-Back off on `busy` and `no_progress`. If a budget ends a pass with work remaining, let your
-scheduler decide when another limited pass is affordable. Count all attempted calls in your
-cost budget. An interrupted call can still be billed. A time limit bounds asynchronous
-model work and checks time between synchronous database steps. Set your database's own
-lock timeout for the latter.
+Record the outcomes and call count. When the queue is deferred, including a budget exit
+with a pause, honor `result.queue.retry_at` and periodically reconcile. Back off on `busy`
+and `no_progress`. If a limit stops the pass between heads, the scheduler can start
+another pass when it is affordable. If a limit stopped preparation of the head, allow the
+retry deadline to arrive and give the next pass enough time and calls for that head's
+stages, including archive lookup, optional row selection, writing and possible space
+recovery. The time limit bounds asynchronous model work and is checked between synchronous
+steps. Set a separate database lock timeout.
+
+Count attempted calls in your cost budget. A call interrupted by the local deadline or
+caller cancellation may have been billed. Cancellation propagates, so reconcile the
+queue before scheduling again. A process killed before it records the pause cannot
+report the fate of an in-flight call. The single-head `update_from_compression` keeps
+per-call timeouts and the bounded conflict and space-recovery attempts.
 
 `SQLiteConversationLog` stores the pause across restarts and reports the total backlog
 including batches behind a deferred head. Custom hosts can adopt

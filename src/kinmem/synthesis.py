@@ -374,7 +374,9 @@ Good summary
 
     async def update_from_compression(self, user_id: str, database) -> None:
         """Process up to one committed batch using the same recovery path as a drain."""
-        result = await self.drain_query_memory(user_id, database, max_batches=1)
+        self._check_queue(user_id, database)
+        calls = _WriteCalls(self.gateway, None, None, self._monotonic)
+        result = await self._drain_query_memory(user_id, database, max_batches=1, calls=calls)
         healthy = result.queue.pause is None and result.stop in {"empty", "no_ready", "batch_limit"} and not any(
             outcome.recovered_space for outcome in result.outcomes
         )
@@ -385,15 +387,19 @@ Good summary
                                  max_calls: int = 24, max_seconds: float = 240) -> DrainResult:
         """Process ready FIFO batches on the caller's schedule, subject to all three limits.
 
-        Cancellation propagates. A budget exit leaves the unacknowledged head intact.
+        Cancellation propagates. A budget exit or cancellation after a call has started
+        for the head schedules a retry without counting a batch failure.
         A host with multiple entry points must serialize a profile before starting this call.
         """
         self._check_queue(user_id, database)
         if max_batches < 1 or max_calls < 0 or not 0 < max_seconds < float("inf"):
             raise ValueError("Invalid memory drain budget")
+        calls = _WriteCalls(self.gateway, max_calls, max_seconds, self._monotonic)
+        return await self._drain_query_memory(user_id, database, max_batches=max_batches, calls=calls)
+
+    async def _drain_query_memory(self, user_id, database, *, max_batches, calls) -> DrainResult:
         if self._writing:
             return DrainResult((), "busy", 0, QueueState(None))
-        calls = _WriteCalls(self.gateway, max_calls, max_seconds, self._monotonic)
         clock = self._clock or getattr(database, "clock", time.time)
         outcomes = []
         queue = QueueState(None)
@@ -424,7 +430,21 @@ Good summary
                 if queued is None:
                     stop = "no_ready"
                     break
-                outcome, stop = await self._process_batch(user_id, database, queued, queue.pause, calls, clock)
+                calls_before = calls.calls
+                try:
+                    outcome, stop = await self._process_batch(user_id, database, queued, queue.pause, calls, clock)
+                except _LimitReached as exc:
+                    stop = exc.stop
+                    if calls.calls == calls_before:
+                        break
+                    outcome = self._pause_interrupted(user_id, database, queued, queue.pause, clock(), stop)
+                except asyncio.CancelledError:
+                    if calls.calls > calls_before:
+                        try:
+                            self._pause_interrupted(user_id, database, queued, queue.pause, clock(), "cancelled")
+                        except Exception as exc:
+                            logger.warning("Could not defer cancelled query-memory preparation: %s", type(exc).__name__)
+                    raise
                 if outcome is not None:
                     outcomes.append(outcome)
                 if stop:
@@ -578,6 +598,11 @@ Good summary
         self._report_pause(pause, now)
         self._report("deferred", batch_id=batch["id"], reason=pause.reason, failures=batch["failures"], counted=False)
         return BatchOutcome("deferred", batch["id"], pause.reason, batch["failures"]), "deferred"
+
+    def _pause_interrupted(self, user_id, database, queued, prior, now, reason):
+        pause = _next_pause("interrupted", reason, now, prior)
+        outcome, _ = self._pause_batch(user_id, database, queued, prior, pause, now)
+        return outcome
 
     def _count_failure(self, user_id, database, queued, prior, pause, exc, version, now):
         failures = queued[0]["failures"] + 1

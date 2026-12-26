@@ -38,20 +38,21 @@ class _DependencyUnavailable(Exception):
 
 
 class _WriteCalls:
-    def __init__(self, gateway: ModelGateway, max_calls: int, max_seconds: float, monotonic: Callable[[], float]):
+    def __init__(self, gateway: ModelGateway, max_calls: int | None, max_seconds: float | None,
+                 monotonic: Callable[[], float]):
         self.gateway = gateway
         self.max_calls = max_calls
         self.monotonic = monotonic
-        self.deadline = monotonic() + max_seconds
+        self.deadline = monotonic() + max_seconds if max_seconds is not None else None
         self.calls = 0
         self.failures: dict[str, ModelFailure] = {}
 
     def check_time(self) -> None:
-        if self.monotonic() >= self.deadline:
+        if self.deadline is not None and self.monotonic() >= self.deadline:
             raise _LimitReached("time_limit")
 
     def require_calls(self, count: int) -> None:
-        if self.calls + count > self.max_calls:
+        if self.max_calls is not None and self.calls + count > self.max_calls:
             raise _LimitReached("call_limit")
 
     async def complete(self, call: ModelCall) -> ModelReply:
@@ -60,7 +61,8 @@ class _WriteCalls:
             raise _DependencyUnavailable(self.failures[call.model_class])
         self.require_calls(1)
         self.calls += 1
-        limit = asyncio.timeout(self.deadline - self.monotonic())
+        remaining = self.deadline - self.monotonic() if self.deadline is not None else None
+        limit = asyncio.timeout(remaining)
         try:
             async with limit:
                 reply = await self.gateway.complete(call)

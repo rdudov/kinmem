@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -135,8 +136,10 @@ async def test_three_real_capacity_failures_drop_only_the_head_and_keep_the_tail
     assert ready.profiles.load_profile("u")[0]["records"][-1]["source_ids"] == [tail]
 
 
-async def test_busy_and_cancellation_leave_the_head_untouched(ready):
+@pytest.mark.parametrize("legacy_entry", [False, True])
+async def test_busy_and_cancellation_defer_a_started_head_without_counting(ready, legacy_entry):
     enqueue(ready)
+    batch = ready.next_query_memory_batch("u")
     entering = asyncio.Event()
     release = asyncio.Event()
 
@@ -147,14 +150,20 @@ async def test_busy_and_cancellation_leave_the_head_untouched(ready):
             return add_detail(call)
 
     synth = QueryMemorySynthesizer(ready.profiles, "u", Waiting())
-    pending = asyncio.create_task(synth.drain_query_memory("u", ready))
+    process = synth.update_from_compression if legacy_entry else synth.drain_query_memory
+    pending = asyncio.create_task(process("u", ready))
     await entering.wait()
     assert (await synth.drain_query_memory("u", ready)).stop == "busy"
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
         await pending
-    assert ready.next_query_memory_batch("u")[0]["failures"] == 0
+    queue = synth.query_memory_queue("u", ready)
+    assert (queue.pending, queue.pause.kind, queue.pause.reason) == (1, "interrupted", "cancelled")
+    assert ready.next_query_memory_batch("u") is None
     release.set()
+    assert (await synth.drain_query_memory("u", ready)).calls == 0
+    ready.clock.now = queue.retry_at
+    assert ready.next_query_memory_batch("u") == batch
     assert (await synth.drain_query_memory("u", ready)).outcomes[0].status == "written"
 
 
@@ -178,22 +187,140 @@ async def test_sqlite_busy_at_commit_does_not_consume_failure(tmp_path):
         log.db.close()
 
 
-async def test_time_and_batch_limits_at_public_entry_point(ready):
+async def test_time_and_batch_limits_between_heads_do_not_defer_the_tail(ready, monkeypatch):
     enqueue(ready)
+    tail = enqueue(ready, "Take the tram.")
+    elapsed = Clock()
+    gateway = FixtureGateway(add_detail)
+    synth = QueryMemorySynthesizer(ready.profiles, "u", gateway, monotonic=elapsed)
+    finish = ready.finish_query_memory_batch
+
+    def finish_after_deadline(*args):
+        written = finish(*args)
+        elapsed.now += 3
+        return written
+
+    monkeypatch.setattr(ready, "finish_query_memory_batch", finish_after_deadline)
+    result = await synth.drain_query_memory("u", ready, max_seconds=2)
+    assert (result.stop, result.calls, result.queue.pending) == ("time_limit", 1, 1)
+    assert result.outcomes[0].status == "written" and result.queue.pause is None
+    unchanged = ready.next_query_memory_batch("u")
+    no_calls = await synth.drain_query_memory("u", ready, max_calls=0)
+    assert no_calls.stop == "call_limit" and no_calls.calls == 0 and not no_calls.outcomes
+    assert no_calls.queue.pause is None and ready.next_query_memory_batch("u") == unchanged
+    enqueue(ready, "The booking is confirmed.")
+    result = await synth.drain_query_memory("u", ready, max_batches=1)
+    assert (result.stop, result.calls, result.queue.pending) == ("batch_limit", 1, 1)
+    assert ready.profiles.load_profile("u")[0]["records"][-1]["source_ids"] == [tail]
+
+
+@pytest.mark.parametrize("reason, limits, started", [
+    ("time_limit", {"max_seconds": 150}, 2),
+    ("call_limit", {"max_calls": 1}, 1),
+])
+async def test_interrupted_preparation_is_durable_and_resumes_without_a_turn(tmp_path, reason, limits, started):
+    path = tmp_path / "interrupted.sqlite"
+    wall = Clock()
+    elapsed = Clock()
+    events = []
+
+    def receive(namespace, event, **fields):
+        events.append((namespace, event, fields))
+
+    def respond(call):
+        # Both stages finish within their own timeout. Only their sum exceeds 150 s.
+        delay = 55 if call.purpose == "memory_profile_select" else 110
+        assert delay < call.timeout
+        elapsed.now += delay
+        return ModelReply('{"rows": []}') if call.purpose == "memory_profile_select" else add_detail(call)
+
+    def writer(log, gateway):
+        return QueryMemorySynthesizer(log.profiles, "u", gateway, monotonic=elapsed,
+                                      events=receive, settings=MemorySettings(profile_row_selection=True))
+
+    def batches(log):
+        return log.db.execute("SELECT id, sources, failures, retry_at FROM kinmem_batches ORDER BY id").fetchall()
+
+    gateway = FixtureGateway(respond)
+    log = chat_log(path)
+    with closing(log.db):
+        log.clock = wall
+        seed(log)
+        sources = [enqueue(log), enqueue(log, "Take the tram.")]
+        before = log.profiles.load_profile("u")
+        # A previous real failure remains on the head through the interruption.
+        broken = FixtureGateway(lambda call: ModelReply('{"rows": []}') if call.purpose == "memory_profile_select"
+                                else ModelReply(""))
+        failed = await writer(log, broken).drain_query_memory("u", log)
+        assert failed.outcomes[0].failures == 1
+        wall.now = failed.queue.retry_at
+        original_batches = batches(log)
+        synth = writer(log, gateway)
+        result = await synth.drain_query_memory("u", log, **limits)
+        assert (result.stop, result.calls, result.queue.pending) == (reason, started, 2)
+        outcome, = result.outcomes
+        assert (outcome.status, outcome.reason, outcome.failures) == ("deferred", reason, 1)
+        assert result.queue.pause.kind == "interrupted" and result.queue.retry_at > wall.now
+        assert events[-1] == ("memory.profile", "deferred",
+                              dict(batch_id=outcome.batch_id, reason=reason, failures=1, counted=False))
+        assert batches(log) == original_batches and log.profiles.load_profile("u") == before
+        for _ in range(2):
+            await synth.update_from_compression("u", log)
+        assert len(gateway.calls) == started
+
+    log = chat_log(path)
+    with closing(log.db):
+        log.clock = wall
+        synth = writer(log, gateway)
+        waiting = await synth.drain_query_memory("u", log, **limits)
+        assert waiting.stop == "deferred" and waiting.calls == 0 and waiting.queue == result.queue
+        assert batches(log) == original_batches
+        wall.now = waiting.queue.retry_at
+        finished = await synth.drain_query_memory("u", log, max_seconds=360, max_calls=4)
+        assert finished.stop == "empty" and finished.queue.pause is None and finished.calls == 4
+        assert [(outcome.batch_id, outcome.status, outcome.failures) for outcome in finished.outcomes] == [
+            (original_batches[0][0], "written", 1), (original_batches[1][0], "written", 0)]
+        profile, _ = log.profiles.load_profile("u")
+        assert [row["source_ids"] for row in profile["records"][1:]] == [[source] for source in sources]
+        assert (await synth.drain_query_memory("u", log)).calls == 0
+        assert len(gateway.calls) == started + 4
+
+
+async def test_legacy_update_has_no_aggregate_deadline_and_writes_only_one_head(ready):
+    source = enqueue(ready)
     enqueue(ready, "Take the tram.")
     elapsed = Clock()
 
     def slow(call):
-        elapsed.now += 3
-        return add_detail(call)
+        elapsed.now += 130  # reproduce the slow stages independently of real time
+        return ModelReply('{"rows": []}') if call.purpose == "memory_profile_select" else add_detail(call)
 
     gateway = FixtureGateway(slow)
-    synth = QueryMemorySynthesizer(ready.profiles, "u", gateway, monotonic=elapsed)
-    result = await synth.drain_query_memory("u", ready, max_seconds=2)
-    assert result.stop == "time_limit" and result.calls == 1 and result.queue.pending == 2
-    assert ready.next_query_memory_batch("u")[0]["failures"] == 0
-    result = await synth.drain_query_memory("u", ready, max_seconds=5, max_batches=1)
-    assert result.stop == "batch_limit" and result.calls == 1 and result.queue.pending == 1
+    synth = QueryMemorySynthesizer(ready.profiles, "u", gateway, monotonic=elapsed,
+                                   settings=MemorySettings(profile_row_selection=True))
+    assert await synth.update_from_compression("u", ready) is None
+    assert synth.query_memory_queue("u", ready).pending == 1
+    assert [call.purpose for call in gateway.calls] == ["memory_profile_select", "memory_profile_update"]
+    assert ready.profiles.load_profile("u")[0]["records"][-1]["source_ids"] == [source]
+
+
+async def test_elapsed_timeout_interrupts_the_gateway_and_defers_the_head(ready):
+    enqueue(ready)
+    cancelled = asyncio.Event()
+
+    class Waiting:
+        async def complete(self, call):
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+    synth = QueryMemorySynthesizer(ready.profiles, "u", Waiting())
+    result = await synth.drain_query_memory("u", ready, max_seconds=0.1)
+    assert cancelled.is_set()
+    assert result.stop == "time_limit" and result.calls == 1
+    assert result.queue.pause.reason == "time_limit"
+    assert result.outcomes[0].failures == 0
 
 
 async def test_dependency_in_required_archive_read_does_not_call_writer(ready):

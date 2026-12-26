@@ -129,7 +129,8 @@ async update_from_compression(user_id: str, database: ConversationLog) -> None
 ```
 
 Runs the same recovery path as `drain_query_memory` for one head and keeps the original
-`None` return. `ContextCompressor.compress_context_background` calls it after a turn. In a
+`None` return. It uses per-call timeouts and has no aggregate drain deadline or call quota.
+`ContextCompressor.compress_context_background` calls it after a turn. In a
 healthy pass it can also run the existing best-effort maintenance compaction when the active
 profile exceeds 90%. The log must belong to the same assistant and the handle to this user.
 
@@ -147,6 +148,12 @@ def query_memory_queue(user_id: str, database: BatchQueue) -> QueueState
 | `calls` | Model calls started during the pass, across all stages, including compaction and re-preparation. |
 | `stop` | `empty`, `no_ready`, `busy`, `deferred`, `no_progress`, `batch_limit`, `call_limit`, or `time_limit`. Cancellation propagates to the caller. |
 | `queue` | `QueueState`: total `pending` when supported, `head_id`, `head_retry_at`, optional `pause`, and the earliest useful scheduled check `retry_at` in host epoch seconds. A contended call can have unknown status. |
+
+When a limit stops preparation after a call has started for that head, the result has an
+interrupted pause and a `deferred` outcome with reason `time_limit` or `call_limit`. A limit
+between heads leaves the next head's schedule alone. When the caller cancels an attempt
+after a call has started, the pause reason is `cancelled` and cancellation still propagates.
+These interruptions leave the head's failure count unchanged.
 
 Both methods check user and assistant ownership. An older queue supplies no count or
 head deadline. Its profile-level recovery pause lives only on the current handle.
@@ -751,6 +758,7 @@ Catch and log inside the callback if your sink can fail.
 | `queue_changed` | no | The head was acknowledged elsewhere or a source message changed. |
 | `provider_timeout`, `provider_network`, `provider_rate_limit`, `provider_unavailable` | no | A confirmed service interruption. The retry delay grows from one to fifteen minutes and respects a longer Retry-After. |
 | `provider_auth`, `provider_billing`, `provider_config` | no | Service credentials, billing or configuration need attention. The retry delay grows from thirty minutes to two hours. |
+| `time_limit`, `call_limit`, `cancelled` | no | Preparation stopped after a call started for the current batch. Retry backoff grows from five minutes to an hour. |
 | `host_write_refused` | no | The host refused publication inside its transaction. The retry delay grows from five minutes to an hour. |
 | `failures_exhausted` | — | Only in `dropped`: the head already had `max_failures` failures when it was taken (for example after the setting was lowered). |
 
@@ -859,8 +867,8 @@ Where to look for a stage:
 | --- | --- |
 | Which turns get summarized | `l1.py` `_find_messages_to_compress`, `window.py` |
 | The L1 summary | `l1.py` `_create_level1_aggregate`, `compression_prompts.py` |
-| The profile edit | `synthesis.py` `QueryMemorySynthesizer.update_from_compression` (its body is `_update_from_compression`) → `_prepare_profile_update`; `profile_updates.py` |
-| Retry and drop of a batch | `synthesis.py` `_failed`, `_drop` |
+| The profile edit | `synthesis.py` `update_from_compression` or `drain_query_memory` → `_drain_query_memory` → `_process_batch` → `_prepare_profile_update`; `profile_updates.py` |
+| Retry and drop of a batch | `synthesis.py` `_pause_batch`, `_record_failure` |
 | Archive moves | `profile_eviction.py` `plan_eviction` |
 | Story compaction | `synthesis.py` `compact_histories`, `_compact_track` |
 | The read | `synthesis.py` `synthesize`, `_select_archived`, `_raw_history_payload`, `_render` |

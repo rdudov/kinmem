@@ -110,7 +110,7 @@ class BatchQueue(Protocol):
 class RecoveryPause:
     """Profile-level pause. It can outlive the head that caused it."""
 
-    kind: Literal["service", "capacity", "host"]
+    kind: Literal["service", "capacity", "host", "interrupted"]
     reason: str
     retry_at: float
     started_at: float
