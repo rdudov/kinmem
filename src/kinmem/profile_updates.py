@@ -184,9 +184,17 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
         if not isinstance(edit, dict):
             raise InvalidEdit("edit_shape")
         action = edit.get("action")
-        if not isinstance(action, str) or action not in EDIT_FIELDS or set(edit) != EDIT_FIELDS[action] | {"action", "sources"}:
+        if not isinstance(action, str) or action not in EDIT_FIELDS:
             raise InvalidEdit("operation")
-        sources = edit["sources"]
+        fields = EDIT_FIELDS[action] | {"action", "sources"}
+        sources = edit.get("sources")
+        if (action == "append_event" and set(edit) == fields | {"date"}
+                and isinstance(sources, list) and len(sources) == 1
+                and isinstance(sources[0], str) and sources[0] in evidence
+                and edit["date"] == evidence.get(sources[0])):
+            edit = {key: value for key, value in edit.items() if key != "date"}
+        if set(edit) != fields:
+            raise InvalidEdit("operation")
         if (not isinstance(sources, list) or not sources or
                 any(not isinstance(key, str) or key not in evidence for key in sources)):
             raise InvalidEdit("source")

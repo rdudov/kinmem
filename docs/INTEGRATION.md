@@ -21,8 +21,8 @@ are in the source archive, not in the wheel.
 
 Kinmem works on your existing chat table; it keeps no copy of messages
 ([Storage](STORAGE.md)). Without a chat table, use `SQLiteConversationLog(connection,
-assistant_id)`: it creates `kinmem_messages`, `kinmem_summaries` and `kinmem_batches` and
-implements steps 1 and 2.
+assistant_id)`: it creates the message, summary, queue and recovery tables and implements
+steps 1 and 2.
 
 - Add `memory_context_only`, `reply_to`, `aggregate_id` and `keywords` (text, the keyword
   index) to your message rows.
@@ -57,7 +57,9 @@ service (the example uses 300 seconds).
 Use `kinmem.providers.from_env()` ([Models](MODELS.md)) or implement
 [`ModelGateway`](REFERENCE.md#modelgateway-protocol): map each model class to a model, respect
 `max_tokens`, `timeout` and, if your provider supports it, `json_schema`; return
-`ModelReply("")` on any failure; return truncated text as received.
+`ModelReply("", failure=ModelFailure(...))` when the dependency is unavailable. Use
+`ModelReply("")` for an ordinary empty answer and `truncated=True` when the provider cut the
+reply short. Leave cancellation to the caller.
 
 ## 4. Bind users
 
@@ -307,14 +309,53 @@ raises.
 | the same turn passed twice | Rows already summarized are skipped; the second call usually does nothing. |
 | a reply stored after the next question | Set its `reply_to` to its question: it is summarized right after that question's exchange (otherwise in log order). |
 
-Each call processes at most one queued batch. If batches can pile up (many short turns, a
-provider outage), also run `stores.for_user(user_id=user_id).update_from_compression(user_id=user_id, database=log)`
-from a periodic job until `next_query_memory_batch` returns None.
+Each call processes at most one queued batch. A host-owned worker can also process a
+committed backlog without another turn.
+
+### Schedule queue recovery
+
+Wake the worker after a batch is committed, on startup, and at the head's reported retry
+time. Periodically reconcile with your database so a busy writer or a lost wake cannot leave
+work behind. Every entry point that can write the same assistant/user profile, including
+the after-turn path, must use the same host-owned lock before the first gateway call.
+A shared database protects publication with CAS, but two independent hosts can still pay
+for the same preparation unless the host coordinates them.
+
+Inside that lock, run one bounded pass:
+
+```python
+profile = stores.for_user(user_id)
+if profile is not None:
+    result = await profile.drain_query_memory(
+        user_id, log, max_batches=4, max_calls=12, max_seconds=90,
+    )
+```
+
+Record the outcomes and call count, and use `result.stop` to decide when to wake again.
+Use `result.queue.retry_at` on `deferred`, with periodic reconciliation as a fallback.
+Back off on `busy` and `no_progress`. If a budget ends a pass with work remaining, let your
+scheduler decide when another limited pass is affordable. Count all attempted calls in your
+cost budget. An interrupted call can still be billed. A time limit bounds asynchronous
+model work and checks time between synchronous database steps. Set your database's own
+lock timeout for the latter.
+
+`SQLiteConversationLog` stores the pause across restarts and reports the total backlog
+including batches behind a deferred head. Custom hosts can adopt
+[`RecoveryQueue`](REFERENCE.md#recoveryqueue). With the original `BatchQueue` interface,
+Kinmem reports `no_ready` when it cannot tell whether the head is deferred or the queue is
+empty. Keep periodic reconciliation for this case and when work stopped under contention.
+The library does not own timers, background workers, a cross-process lease, or the host's
+publication policy. A host can raise `ProfileWriteRefused` inside its publication transaction;
+it can wait for its own admission policy before allowing the bounded probe at or after the
+reported retry time.
+
+Run `python examples/recover_memory.py` from the source checkout for a key-free example
+showing archive recall, compaction and a capacity pause that resolves without another turn.
 
 ## 8. Operate
 
-- Monitor `dropped` events and their `reason`; a run of `profile_capacity` means a full
-  profile is losing new facts.
+- Monitor `dropped` separately from `written` and `acknowledged`. A `paused` event includes
+  a reason, a retry time and a prolonged-pause signal.
 - Back up the chat, summaries, queue and Kinmem tables together; test upgrades on a copy.
 - Decide retention and deletion for the chat, summaries, profiles and provider logs
   ([Storage: delete a user's data](STORAGE.md#delete-a-users-data)).

@@ -325,33 +325,29 @@ async def test_invalid_archive_lookup_is_counted_and_never_calls_writer(pending,
 
 
 @pytest.mark.asyncio
-async def test_a_full_profile_drops_the_batch_without_repeating_model_calls_and_the_queue_moves_on(host, pending):
-    """Capacity counts as a failure: the head is dropped unwritten, and the next batch is processed."""
+async def test_a_full_profile_pauses_both_entry_points_until_room_is_available(pending):
     log = pending
     snapshot = stored(log)
-    events = []
+    now = 100.0
+    log.clock = lambda: now
     gateway = Scripted()
-    store = QueryMemoryStores(gateway, log.profiles,
-                              events=lambda *a, **k: events.append((a, k))).for_user("a")
+    store = QueryMemoryStores(gateway, log.profiles).for_user("a")
     store.MAX_ACTIVE_STORE_BYTES = store._active_bytes(snapshot) + 60
     queue_second_batch(log)
-    for _ in range(store.settings.max_failures):
-        make_ready(log)
+    for _ in range(5):
         await store.update_from_compression("a", log)
-        assert stored(log) == snapshot
-    assert gateway.calls == ["memory_profile_update"]       # retries on the same snapshot skip the model
-    assert events == [
-        (("memory.profile", "deferred"), {"batch_id": 1, "reason": "profile_capacity", "failures": 1, "counted": True}),
-        (("memory.profile", "deferred"), {"batch_id": 1, "reason": "profile_capacity", "failures": 2, "counted": True}),
-        (("memory.profile", "dropped"), {"batch_id": 1, "reason": "profile_capacity", "failures": 3,
-                                         "message_ids": [1, 2, 3]}),
-    ]
-    assert tuple(queued(log)) == (1, 0)
-    store.MAX_ACTIVE_STORE_BYTES = QueryMemorySynthesizer.MAX_ACTIVE_STORE_BYTES   # space was freed
-    await store.update_from_compression("a", log)
-    assert tuple(queued(log)) == (0, 0)
-    assert [r["value"] for r in records(log)] == ["I'm Mel.", "Scripted fact"]
-    assert [r["source_ids"] for r in records(log)][1] == ["db:4"]
+        state = store.query_memory_queue("a", log)
+        assert state.pending == 2 and state.pause.reason == "profile_capacity"
+        now = state.retry_at
+        result = await store.drain_query_memory("a", log)
+        assert result.stop == "deferred" and stored(log) == snapshot
+    assert gateway.calls == ["memory_profile_update"] and tuple(queued(log)) == (2, 1)
+    store.MAX_ACTIVE_STORE_BYTES = QueryMemorySynthesizer.MAX_ACTIVE_STORE_BYTES
+    now = result.queue.retry_at
+    result = await store.drain_query_memory("a", log)
+    assert [outcome.status for outcome in result.outcomes] == ["written", "written"]
+    assert result.queue.pending == 0 and result.queue.pause is None
+    assert [r["source_ids"] for r in records(log)][1:] == [["db:3"], ["db:4"]]
 
 
 @pytest.mark.asyncio
@@ -432,8 +428,8 @@ async def test_an_unloadable_profile_counts_against_the_batch(pending):
     store = QueryMemoryStores(Scripted(), log.profiles,
                               events=lambda *a, **k: events.append((a, k))).for_user("a")
     replace_profile(log, {"records": [], "core_ids": []})
-    with pytest.raises(ValueError):     # the compaction check that follows meets the same profile
-        await store.update_from_compression("a", log)
+    result = await store.drain_query_memory("a", log)
+    assert result.outcomes[0].reason == "profile_unavailable"
     assert events[0][1]["reason"] == "profile_unavailable" and tuple(queued(log)) == (1, 1)
 
 

@@ -12,6 +12,7 @@ import re
 from collections import defaultdict
 
 from .contracts import SERVICE, WRITER, ModelCall
+from .recovery import _LimitReached
 from .text import parse_write_reply
 
 
@@ -44,7 +45,15 @@ async def lookup_topics(gateway, user_id, question, index):
         ),
         purpose="memory_archive_lookup", temperature=0, max_tokens=500, user_id=user_id,
     ))
-    return parse_write_reply(call.content)["archive_topic_ids"], call.llm_call_id
+    if call.truncated:
+        raise ValueError("truncated archive selection")
+    keys = parse_write_reply(call.content)["archive_topic_ids"]
+    indexed = {entry["id"] for entry in index}
+    if not isinstance(keys, list) or len(keys) > TOPICS_PER_LOOKUP or any(
+        not isinstance(key, str) or key not in indexed for key in keys
+    ):
+        raise ValueError("invalid archive selection")
+    return keys, call.llm_call_id
 
 
 def _movable(proposal, original, history_min_events):
@@ -64,6 +73,11 @@ def _movable(proposal, original, history_min_events):
         and not any(event.get("corrected_on") for event in row.get("timeline") or ())
     }
     return movable_records, movable_tracks
+
+
+def eviction_candidates(proposal, history_min_events):
+    """Eligible active rows whose archive feasibility can change after a pause."""
+    return _movable(proposal, proposal[:2], history_min_events)
 
 
 def _days(kind, row):
@@ -240,19 +254,6 @@ NAME_PROMPT = (
 MODEL_OPTIONS = dict(model_class=WRITER, temperature=0, timeout=90)
 
 
-def _reply_object(text):
-    text = (text or "").strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0]
-    start = text.find("{")
-    if start < 0:
-        raise ValueError("no JSON object")
-    value, _ = json.JSONDecoder().raw_decode(text[start:])
-    if not isinstance(value, dict):
-        raise ValueError("not a JSON object")
-    return value
-
-
 def _summary(topic, title):
     dates = sorted({
         day for row in topic["records"] for day in row.get("dates") or () if day
@@ -290,9 +291,11 @@ async def plan_eviction(gateway, user_id, proposal, original, index, needed, his
             system_prompt=RANK_PROMPT.format(today=max(days) if days else ""),
             purpose="memory_profile_eviction", max_tokens=12_000, user_id=user_id, **MODEL_OPTIONS,
         ))
-        ranked = _reply_object(call.content).get("order")
+        ranked = parse_write_reply(call.content if not call.truncated else "").get("order")
         if isinstance(ranked, list):
             order = list(dict.fromkeys(item for item in ranked if isinstance(item, str) and item in by_id))
+    except _LimitReached:
+        raise
     except Exception:
         order = []
     by_model = len(order)
@@ -325,12 +328,14 @@ async def plan_eviction(gateway, user_id, proposal, original, index, needed, his
             system_prompt=NAME_PROMPT.replace("{who}", who),
             purpose="memory_profile_eviction_titles", max_tokens=10_000, user_id=user_id, **MODEL_OPTIONS,
         ))
-        named = _reply_object(call.content).get("titles")
+        named = parse_write_reply(call.content if not call.truncated else "").get("titles")
         named_ok = isinstance(named, list)
         for item in named if isinstance(named, list) else ():
             if (isinstance(item, dict) and item.get("block") in chosen and item["block"] not in titles
                     and isinstance(item.get("title"), str) and 0 < len(item["title"].strip()) <= TITLE_CHARS):
                 titles[item["block"]] = " ".join(item["title"].split())
+    except _LimitReached:
+        raise
     except Exception:
         titles, named_ok = {}, False
     seen = {entry["title"] for entry in index}

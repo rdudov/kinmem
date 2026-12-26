@@ -182,6 +182,10 @@ To add memory to your own application and database, follow the
 | [Models](https://github.com/rdudov/kinmem/blob/main/docs/MODELS.md) | Which model for which stage, provider adapters, environment variables |
 | [Benchmark](https://github.com/rdudov/kinmem/blob/main/docs/BENCHMARK.md) | Quality and token cost against six other approaches |
 
+Run [`recover_memory.py`](examples/recover_memory.py) offline to archive and recall a card,
+compact a long history while preserving its sources, and resume a capacity-blocked write
+on a host-scheduled wake.
+
 The other examples: [`quickstart.py`](https://github.com/rdudov/kinmem/blob/main/examples/quickstart.py)
 reads memory for one question and prints its sources;
 [`providers.py`](https://github.com/rdudov/kinmem/blob/main/examples/providers.py) runs the

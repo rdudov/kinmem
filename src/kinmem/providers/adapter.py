@@ -1,10 +1,4 @@
-"""The request path shared by the provider adapters: one POST per call, never an exception.
-
-A subclass says how a `ModelCall` becomes the provider's request body and how its response
-body becomes text. Everything that can go wrong (HTTP error, timeout, refusal, safety stop,
-malformed body) ends as `ModelReply("")`, as `ModelGateway` requires. A reply cut at the token
-limit is returned as received; the library decides what to do with it.
-"""
+"""One POST per model call, with shared failure and truncation metadata."""
 
 from __future__ import annotations
 
@@ -12,11 +6,12 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Optional
 
 import aiohttp
 
-from ..contracts import EventSink, ModelCall, ModelReply, no_events
+from ..contracts import EventSink, ModelCall, ModelFailure, ModelReply, no_events
 
 logger = logging.getLogger("kinmem.providers")
 
@@ -51,12 +46,59 @@ class Answer:
     usage: dict
     # Set when the provider declined or failed inside a 200 response; the text is discarded.
     refused: Optional[str] = None
+    error_status: int | None = None
 
 
 class ProviderHTTPError(Exception):
-    def __init__(self, status: int, body: str):
-        super().__init__(f"HTTP {status}: {body}")
+    def __init__(self, status: int, retry_after: str | None = None):
+        super().__init__(f"HTTP {status}")
         self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_seconds(value: str | None) -> float | None:
+    if value is None:
+        return None
+    if value.isascii() and value.isdecimal():
+        try:
+            return float(int(value))
+        except (OverflowError, ValueError):
+            return None
+    try:
+        retry = parsedate_to_datetime(value)
+        if retry.tzinfo is not None:
+            return max(0.0, retry.timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def _http_failure(status: int | None, retry_after: str | None = None) -> ModelFailure | None:
+    if status in (401, 403):
+        return ModelFailure("provider_auth")
+    if status == 402:
+        return ModelFailure("provider_billing")
+    if status in (400, 404, 405, 422):
+        return ModelFailure("provider_config")
+    if status == 429:
+        return ModelFailure("provider_rate_limit", _retry_seconds(retry_after))
+    if status in (408, 504):
+        return ModelFailure("provider_timeout", _retry_seconds(retry_after))
+    if status is not None and 500 <= status < 600:
+        return ModelFailure("provider_unavailable", _retry_seconds(retry_after))
+    return None
+
+
+def _failure(exc: Exception) -> ModelFailure | None:
+    if isinstance(exc, TimeoutError):
+        return ModelFailure("provider_timeout")
+    if isinstance(exc, (ProviderHTTPError, aiohttp.ClientResponseError)):
+        return _http_failure(exc.status, getattr(exc, "retry_after", None))
+    if isinstance(exc, aiohttp.InvalidURL):
+        return ModelFailure("provider_config")
+    if isinstance(exc, (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, OSError)):
+        return ModelFailure("provider_network")
+    return None
 
 
 class Adapter:
@@ -101,16 +143,18 @@ class Adapter:
         try:
             async with asyncio.timeout(timeout):
                 answer = self.parse(await self._post(self.url(route), self.body(call, route), timeout))
-        except Exception as exc:   # the contract: any provider failure is an empty reply
+        except Exception as exc:
             status = getattr(exc, "status", None)
             logger.warning("%s %s %s failed: %s%s", self.name, route.model, call.purpose,
                            type(exc).__name__, f" (HTTP {status})" if status else "")
-            self._report(call, route, started, "failed", error=type(exc).__name__, http_status=status)
-            return ModelReply("")
+            failure = _failure(exc)
+            self._report(call, route, started, "failed", error=type(exc).__name__, http_status=status,
+                         reason=failure.reason if failure else None)
+            return ModelReply("", failure=failure)
         if answer.refused:
             logger.warning("%s %s %s returned no answer: %s", self.name, route.model, call.purpose, answer.refused)
             self._report(call, route, started, "refused", answer=answer)
-            return ModelReply("")
+            return ModelReply("", failure=_http_failure(answer.error_status))
         if answer.finish_reason == self.length:
             # An empty cut reply means reasoning used the whole budget: raise reserve_tokens.
             outcome = "truncated" if answer.text else "reasoning_exhausted"
@@ -125,7 +169,7 @@ class Adapter:
             self._report(call, route, started, "refused", answer=answer)
             return ModelReply("")
         self._report(call, route, started, outcome, answer=answer)
-        return ModelReply(answer.text)
+        return ModelReply(answer.text, truncated=answer.finish_reason == self.length)
 
     async def _post(self, url: str, payload: dict, timeout: float) -> dict:
         if self.session is not None:
@@ -137,7 +181,7 @@ class Adapter:
         async with session.post(url, json=payload, headers=self.headers(),
                                 timeout=aiohttp.ClientTimeout(total=timeout)) as response:
             if response.status >= 400:
-                raise ProviderHTTPError(response.status, (await response.text())[:300])
+                raise ProviderHTTPError(response.status, response.headers.get("Retry-After"))
             body = await response.json(content_type=None)
         if not isinstance(body, dict):
             raise ValueError("response body is not a JSON object")

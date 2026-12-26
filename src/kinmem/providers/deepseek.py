@@ -41,4 +41,6 @@ class DeepSeek(Adapter):
         finish_reason = choice.get("finish_reason")
         refused = "content_filter" if finish_reason == "content_filter" else (
             "refusal" if message.get("refusal") else None)
+        if finish_reason == "insufficient_system_resource":
+            return Answer("", finish_reason, body.get("usage") or {}, "provider_unavailable", error_status=503)
         return Answer(message.get("content") or "", finish_reason, body.get("usage") or {}, refused)

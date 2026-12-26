@@ -41,6 +41,14 @@ CREATE TABLE IF NOT EXISTS kinmem_batches (
 );
 CREATE INDEX IF NOT EXISTS kinmem_batches_head ON kinmem_batches (assistant_id, user_id, id);
 
+-- A profile-level pause for hosts that implement RecoveryQueue.
+CREATE TABLE IF NOT EXISTS kinmem_write_pauses(
+    assistant_id text NOT NULL,
+    user_id text NOT NULL,
+    state text NOT NULL,
+    PRIMARY KEY(assistant_id, user_id)
+);
+
 -- 4. Kinmem's tables, written through your ProfileStore: cards and stories in the profile JSON,
 --    the archive, replaced story events. The JSON columns are text, not jsonb, so the stored
 --    bytes stay exactly as written. `version` is the optimistic lock: save with

@@ -234,7 +234,7 @@ async def test_readme_provider_fragment_builds_a_gateway(monkeypatch):
 
 async def test_integration_fragments_run_in_order(capsys):
     integration = fragments("docs/INTEGRATION.md")
-    assert len(integration) == 6, "a fragment was added or removed: run it here too"
+    assert len(integration) == 7, "a fragment was added or removed: run it here too"
     connection = sqlite3.connect(":memory:")
     log = SQLiteConversationLog(connection, "my-bot")
     events, kept, your_model = [], [], YourModel()
@@ -269,6 +269,8 @@ async def test_integration_fragments_run_in_order(capsys):
     await run(integration[5], ns, "INTEGRATION#5")       # 7. write after the turn
     await background_work()
     assert ns["reply"]["content"] == "Sam." and log.next_query_memory_batch("u2") is None
+    await run(integration[6], ns, "INTEGRATION#6")       # 7. recover the queue
+    assert ns["result"].stop == "empty" and ns["result"].calls == 0
 
 
 async def test_providers_example_runs_offline(monkeypatch, capsys):

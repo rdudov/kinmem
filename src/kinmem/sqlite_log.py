@@ -11,6 +11,7 @@ Schema (created if missing):
                     reply_to, aggregate_id, keywords)
     kinmem_summaries(id, assistant_id, user_id, content, messages_count)
     kinmem_batches(id, assistant_id, user_id, token, sources, failures, retry_at)
+    kinmem_write_pauses(assistant_id, user_id, state)
 
 Search reads the user's messages and compares casefolded text in Python, as the measured
 benchmark host did: exact for every script, no SQLite extension, linear in the user's
@@ -23,11 +24,13 @@ import hashlib
 import json
 import sqlite3
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Callable, Optional
 from uuid import uuid4
 
 from ._sqlite import transaction
+from .contracts import QueueState, RecoveryPause
 from .text import FILE_START
 
 SCHEMA = """
@@ -60,6 +63,13 @@ CREATE TABLE IF NOT EXISTS kinmem_batches(
     sources TEXT NOT NULL,
     failures INTEGER NOT NULL DEFAULT 0,
     retry_at REAL NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS kinmem_batches_fifo ON kinmem_batches(assistant_id, user_id, id);
+CREATE TABLE IF NOT EXISTS kinmem_write_pauses(
+    assistant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY(assistant_id, user_id)
 );
 """
 
@@ -178,9 +188,13 @@ class SQLiteConversationLog:
                                     "ORDER BY id LIMIT 1", *self._key(user_id))), None)
 
     def next_query_memory_batch(self, user_id):
-        head = self._head(user_id)
-        if head and head["retry_at"] <= self.clock():
-            return head, self._batch_rows(head)
+        with transaction(self.db):
+            head = self._head(user_id)
+            now = self.clock()
+            if head is not None and head["retry_at"] <= now:
+                pause = self._pause(user_id)
+                if pause is None or pause.retry_at <= now:
+                    return head, self._batch_rows(head)
         return None
 
     def defer_query_memory_batch(self, user_id, token, *, count_failure=True):
@@ -189,13 +203,58 @@ class SQLiteConversationLog:
                             "WHERE assistant_id=? AND user_id=? AND token=?",
                             (self.clock() + self.retry_seconds, int(count_failure), *self._key(user_id), token))
 
+    def _pause(self, user_id) -> RecoveryPause | None:
+        row = self.db.execute("SELECT state FROM kinmem_write_pauses WHERE assistant_id=? AND user_id=?",
+                              self._key(user_id)).fetchone()
+        return RecoveryPause(**json.loads(row[0])) if row else None
+
+    def query_memory_queue(self, user_id) -> QueueState:
+        with transaction(self.db):
+            head = self._head(user_id)
+            pending, = self.db.execute("SELECT COUNT(*) FROM kinmem_batches WHERE assistant_id=? AND user_id=?",
+                                       self._key(user_id)).fetchone()
+            return QueueState(pending, head["id"] if head else None, head["retry_at"] if head else None,
+                              self._pause(user_id))
+
+    def _matches_head(self, user_id, batch, rows) -> bool:
+        head = self._head(user_id)
+        return head == batch and self._batch_rows(head) == rows
+
+    def _set_pause(self, user_id, pause) -> None:
+        if pause is None:
+            self.db.execute("DELETE FROM kinmem_write_pauses WHERE assistant_id=? AND user_id=?", self._key(user_id))
+        else:
+            self.db.execute("INSERT INTO kinmem_write_pauses(assistant_id,user_id,state) VALUES(?,?,?) "
+                            "ON CONFLICT(assistant_id,user_id) DO UPDATE SET state=excluded.state",
+                            (*self._key(user_id), json.dumps(asdict(pause))))
+
+    def transition_query_memory_batch(self, user_id, queued, *, expected_pause, pause,
+                                      count_failure=False, drop=False, check=None) -> bool:
+        with transaction(self.db, "BEGIN IMMEDIATE"):
+            if self._pause(user_id) != expected_pause:
+                return False
+            if queued is not None:
+                batch, rows = queued
+                if not self._matches_head(user_id, batch, rows):
+                    return False
+                if check is not None:
+                    check()
+                if drop:
+                    self.db.execute("DELETE FROM kinmem_batches WHERE id=?", (batch["id"],))
+                else:
+                    retry_at = batch["retry_at"] if pause else self.clock() + self.retry_seconds
+                    self.db.execute("UPDATE kinmem_batches SET retry_at=?, failures=failures+? WHERE id=?",
+                                    (retry_at, int(count_failure), batch["id"]))
+            self._set_pause(user_id, pause)
+        return True
+
     def finish_query_memory_batch(self, user_id, batch, rows, publish):
         with transaction(self.db, "BEGIN IMMEDIATE"):
-            head = self._head(user_id)
-            if not head or head["token"] != batch["token"] or self._batch_rows(head) != rows:
+            if not self._matches_head(user_id, batch, rows):
                 return False
             publish()   # writes the profile in this transaction
             self.db.execute("DELETE FROM kinmem_batches WHERE id=?", (batch["id"],))
+            self._set_pause(user_id, None)
         return True
 
     # -- search and the reply context (kinmem.SearchableLog) -----------------------------------

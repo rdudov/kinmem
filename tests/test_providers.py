@@ -2,6 +2,9 @@
 
 import asyncio
 import json
+from contextlib import closing
+from datetime import datetime, timezone
+from email.utils import format_datetime
 
 import pytest
 
@@ -9,9 +12,12 @@ aiohttp = pytest.importorskip("aiohttp")
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from kinmem import READER, SERVICE, STRONG, WRITER, ModelCall
+from kinmem import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, MemorySettings, ModelCall,
+                    ModelFailure, QueryMemorySynthesizer)
 from kinmem.providers import (MEASURED_ROUTES, OPENROUTER_ROUTES, DeepSeek, Gemini, OpenRouter, ProviderGateway,
                               Route, from_env)
+
+from conftest import chat_log
 
 SCHEMA = {"type": "object", "properties": {"record_ids": {"type": "array", "items": {"type": "string"}}},
           "additionalProperties": False}
@@ -49,7 +55,7 @@ PROVIDERS = {
 
 
 class FakeProvider:
-    """Answers every POST with the queued (status, body, delay) and records the request."""
+    """Answers every POST with its scheduled stub response and records the request."""
 
     def __init__(self):
         self.replies, self.requests = [], []
@@ -59,13 +65,18 @@ class FakeProvider:
 
     async def handle(self, request):
         self.requests.append({"path": request.path, "headers": dict(request.headers), "json": await request.json()})
-        status, body, delay = self.replies.pop(0)
+        status, body, delay, headers = self.replies.pop(0)
         await asyncio.sleep(delay)
+        if status is None:
+            request.transport.close()
+            return web.Response()
+        if callable(body):
+            body = body(self.requests[-1]["json"])
         return web.Response(status=status, text=body if isinstance(body, str) else json.dumps(body),
-                            content_type="application/json")
+                            content_type="application/json", headers=headers)
 
-    def reply(self, body, status=200, delay=0.0):
-        self.replies.append((status, body, delay))
+    def reply(self, body, status=200, delay=0.0, headers=None):
+        self.replies.append((status, body, delay, headers))
 
 
 @pytest.fixture
@@ -129,7 +140,8 @@ async def test_timeout_is_empty(fake, name):
     events = []
     client, route = adapter(fake, name, events=lambda *a, **k: events.append(k))
     fake.reply(PROVIDERS[name]["ok"]("late"), delay=1.0)
-    assert (await client.complete(call(timeout=0.1), route)).content == ""
+    reply = await client.complete(call(timeout=0.1), route)
+    assert reply.content == "" and reply.failure == ModelFailure("provider_timeout")
     assert events[0]["outcome"] == "failed" and events[0]["error"] == "TimeoutError"
 
 
@@ -317,3 +329,121 @@ async def test_providers_example_fails_when_a_read_does_not_prove_recall(monkeyp
     import re
     with pytest.raises(SystemExit, match=re.escape(message)):
         await run_providers_example(monkeypatch, ScriptedProviders(**script))
+
+
+@pytest.mark.parametrize("name", PROVIDERS)
+@pytest.mark.parametrize("status,reason", [
+    (None, "provider_network"), (503, "provider_unavailable"), (429, "provider_rate_limit"),
+    (401, "provider_auth"), (403, "provider_auth"), (402, "provider_billing"), (404, "provider_config"),
+    (200, None),
+])
+async def test_dependency_failure_survives_the_adapter(fake, name, status, reason):
+    client, route = adapter(fake, name)
+    fake.reply(PROVIDERS[name]["ok"](""), status=status, headers={"Retry-After": "82"})
+    reply = await client.complete(call(), route)
+    assert reply.content == "" and len(fake.requests) == 1
+    if reason is None:
+        assert reply.failure is None
+    else:
+        delay = 82 if status in {429, 503} else None
+        assert reply.failure == ModelFailure(reason, delay)
+
+
+async def test_http_date_retry_after(fake, monkeypatch):
+    client, route = adapter(fake, "deepseek")
+    monkeypatch.setattr("kinmem.providers.adapter.time.time", lambda: 1000)
+    date = format_datetime(datetime.fromtimestamp(1180, timezone.utc), usegmt=True)
+    fake.reply({}, status=429, headers={"Retry-After": date})
+    assert (await client.complete(call(), route)).failure == ModelFailure("provider_rate_limit", 180)
+
+
+async def test_three_batches_recover_in_order_after_half_hour_and_restart(fake, tmp_path):
+    now = 1000
+    database = tmp_path / "queue.sqlite"
+    client, route = adapter(fake, "deepseek")
+    route = Route("deepseek", route.model, route.reasoning)
+    gateway = ProviderGateway(dict.fromkeys(MODEL_CLASSES, route), {"deepseek": client})
+    initial = {"records": [{"id": "core", "value": "I'm Jules.", "subject": "Jules", "field": "name",
+                            "status": "current", "dates": ["2026-03-01"], "source_ids": ["db:1"]}],
+               "core_ids": ["core"], "tracks": []}
+    expected = ["The reading is on Friday.", "Bring the red folder.", "The hall opens at six."]
+
+    def written(request):
+        incoming, = json.loads(request["messages"][-1]["content"])["new_messages"]
+        return chat(json.dumps({"edits": [{"action": "add_record", "subject": "Reading", "field": "Details",
+                                            "text": incoming["text"], "sources": [incoming["id"]]}]}))
+
+    with closing(chat_log(database).db) as connection:
+        # Keep the normal SQLite profile and queue on one connection.
+        from kinmem import SQLiteConversationLog, SQLiteProfileStore
+
+        profiles = SQLiteProfileStore(connection, "demo")
+        log = SQLiteConversationLog(connection, "demo", clock=lambda: now)
+        intro = log.append("u", "user", "I'm Jules.", timestamp="2026-03-01")
+        profiles.create_profile("u", initial)
+        ids = []
+        for detail in expected:
+            source = log.append("u", "user", detail, timestamp="2026-03-02")
+            ids.append(source["id"])
+            log.save_l1_batch("u", "Reading plans", [source], None, False, update_memory=True, previous_originals=[])
+        synth = QueryMemorySynthesizer(profiles, "u", gateway)
+        fake.reply({}, status=503)
+        result = await synth.drain_query_memory("u", log)
+        assert result.queue.pending == 3 and result.queue.retry_at == now + 60
+        assert result.outcomes[0].reason == "provider_unavailable" and result.calls == 1
+        await synth.update_from_compression("u", log)
+        assert len(fake.requests) == 1
+        now = result.queue.retry_at
+        fake.reply({}, status=429, headers={"Retry-After": "120"})
+        result = await synth.drain_query_memory("u", log)
+        assert result.queue.retry_at == now + 120
+        now = result.queue.retry_at
+        fake.reply({}, status=429, headers={"Retry-After": "1620"})
+        result = await synth.drain_query_memory("u", log)
+        assert result.queue.retry_at == 2800 and result.outcomes[0].failures == 0
+        assert connection.execute("SELECT failures FROM kinmem_batches ORDER BY id").fetchall() == [(0,)] * 3
+
+    log = chat_log(database)
+    with closing(log.db):
+        log.clock = lambda: now
+        synth = QueryMemorySynthesizer(log.profiles, "u", gateway)
+        now = 2799
+        waiting = await synth.drain_query_memory("u", log)
+        assert waiting.stop == "deferred" and waiting.calls == 0 and waiting.queue.pending == 3
+        assert waiting.queue.pause.reason == "provider_rate_limit"
+        now = 2800
+        for _ in expected:
+            fake.reply(written)
+        first = await synth.drain_query_memory("u", log, max_calls=2)
+        assert first.stop == "call_limit" and first.calls == 2 and first.queue.pending == 1
+        assert [outcome.batch_id for outcome in first.outcomes] == [1, 2]
+        last = await synth.drain_query_memory("u", log)
+        assert last.stop == "empty" and [outcome.batch_id for outcome in last.outcomes] == [3]
+        assert (await synth.drain_query_memory("u", log)).calls == 0
+        profile, _ = log.profiles.load_profile("u")
+        assert profile["records"][0]["source_ids"] == [f"db:{intro['id']}"]
+        assert [row["value"] for row in profile["records"][1:]] == expected
+        assert [row["source_ids"] for row in profile["records"][1:]] == [[f"db:{ident}"] for ident in ids]
+        assert len(fake.requests) == 6 and all(
+            item["json"]["reasoning_effort"] == "low" and item["json"]["model"] == "deepseek-flash"
+            and item["json"]["max_tokens"] == 12_000 and "response_format" not in item["json"]
+            for item in fake.requests
+        )
+
+
+async def test_auth_failure_in_required_row_selection_pauses_before_writer(fake):
+    client, route = adapter(fake, "deepseek")
+    gateway = ProviderGateway(dict.fromkeys(MODEL_CLASSES, route), {"deepseek": client})
+    log = chat_log()
+    with closing(log.db):
+        log.clock = lambda: 200
+        source = log.append("u", "user", "Practice starts on Friday.", timestamp="2026-01-02")
+        log.profiles.create_profile("u", {"core_ids": ["core"], "records": [
+            {"id": "core", "value": "Ari", "dates": ["2026-01-01"], "source_ids": [f"db:{source['id']}"]}]})
+        log.save_l1_batch("u", "Practice", [source], None, False, update_memory=True, previous_originals=[])
+        synth = QueryMemorySynthesizer(log.profiles, "u", gateway, settings=MemorySettings(profile_row_selection=True))
+        fake.reply({"error": "invalid key"}, status=401)
+        result = await synth.drain_query_memory("u", log)
+        assert result.calls == len(fake.requests) == 1
+        assert result.queue.pause.reason == "provider_auth" and result.queue.retry_at == 2000
+        assert result.outcomes[0].failures == 0

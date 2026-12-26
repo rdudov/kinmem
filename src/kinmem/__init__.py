@@ -11,18 +11,20 @@ profile from a long history already in the log.
 from .assembly import ContextAssembler, ReplyContext
 from .bootstrap import BootstrapPlan, BootstrapSettings, ProfileBootstrap
 from .contracts import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, BatchQueue, ContextSettings, ContextSource,
-                        ConversationLog, MemorySettings, ModelCall, ModelGateway, ModelReply, ProfileConflict,
+                        ConversationLog, MemorySettings, ModelCall, ModelFailure, ModelGateway, ModelReply, ProfileConflict,
+                        ProfileWriteRefused, QueueState, RecoveryPause, RecoveryQueue,
                         ProfileStore, SearchableLog, TurnNotLogged, WindowSettings)
 from .l1 import ContextCompressor
+from .recovery import BatchOutcome, DrainResult
 from .sqlite_log import SQLiteConversationLog
 from .sqlite_store import SQLiteProfileStore
 from .synthesis import (EvictionPlanUnavailable, MemorySynthesisResult, ProfileCapacityError, QueryMemoryStores,
                         QueryMemorySynthesizer)
 
 __all__ = [
-    "BatchQueue", "BootstrapPlan", "BootstrapSettings", "ContextAssembler", "ContextCompressor", "ContextSettings", "ContextSource", "ConversationLog",
-    "EvictionPlanUnavailable", "MODEL_CLASSES", "MemorySettings", "MemorySynthesisResult", "ModelCall",
-    "ModelGateway", "ModelReply", "ProfileBootstrap", "ProfileCapacityError", "ProfileConflict", "ProfileStore", "QueryMemoryStores",
+    "BatchOutcome", "BatchQueue", "BootstrapPlan", "BootstrapSettings", "ContextAssembler", "ContextCompressor", "ContextSettings", "ContextSource", "ConversationLog",
+    "DrainResult", "EvictionPlanUnavailable", "MODEL_CLASSES", "MemorySettings", "MemorySynthesisResult", "ModelCall",
+    "ModelFailure", "ModelGateway", "ModelReply", "ProfileBootstrap", "ProfileCapacityError", "ProfileConflict", "ProfileStore", "ProfileWriteRefused", "QueryMemoryStores", "QueueState", "RecoveryPause", "RecoveryQueue",
     "QueryMemorySynthesizer", "READER", "ReplyContext", "SERVICE", "SQLiteConversationLog", "SQLiteProfileStore",
     "STRONG", "SearchableLog", "TurnNotLogged", "WRITER", "WindowSettings",
 ]

@@ -7,7 +7,8 @@ of message IDs waiting for the profile writer, and per-user profiles. Summaries 
 retell what was said, so they are personal data too ([below](#where-personal-data-is)). All of
 it lives in **your** database, next to the chat. An application without a chat table of its
 own can use Kinmem's reference `SQLiteConversationLog`, which keeps the messages, summaries
-and queue in `kinmem_messages`, `kinmem_summaries` and `kinmem_batches` with the fields below.
+and queue in `kinmem_messages`, `kinmem_summaries` and `kinmem_batches`. The queue's
+profile-level pause lives in `kinmem_write_pauses`.
 
 ```mermaid
 flowchart LR
@@ -74,11 +75,15 @@ One row per batch, strictly first-in, first-out per user:
 | user | Owner of the batch. |
 | `token` | Stable unique string, chosen by you. |
 | sources | The IDs of the batch's `new` and `previous` messages. **IDs only, never text.** |
-| `failures` | Counted failures. The library increases it through `defer_query_memory_batch`. |
+| `failures` | Counted failures. The library increases it on a counted queue transition. |
 | retry time | When the batch is ready again after a deferral. Your choice; the example waits 300 s. |
 
-A batch exists from the moment its summary is saved until the library acknowledges it,
-usually seconds; with failures, up to `max_failures - 1` retry intervals. Then it is deleted.
+A batch exists from the moment its summary is saved until the library acknowledges it.
+The pause table holds the reason, next check time, first failure time, check count and
+capacity measurements, scoped by assistant and user. An open pause can keep all pending
+batches behind the head across restarts. It can survive a terminal failure of that head.
+The SQLite reference creates the table and FIFO index on open, leaving existing queued
+batches, retry times, profiles and archives as stored.
 
 ## What Kinmem stores
 
@@ -123,8 +128,8 @@ retention schedule.
 
 There is no cascade delete in the library. To delete everything Kinmem derived for one user
 of one assistant, first stop that user's background work (`compress_context_background`,
-`update_from_compression`), then delete their rows from the three Kinmem tables and from your
-summaries and queue, in one transaction. Delete the messages themselves according to your own
+`update_from_compression`, `drain_query_memory` and queued maintenance), then delete their
+profile, archive, summaries, queue and recovery state in one transaction. Delete the messages themselves according to your own
 policy:
 
 ```sql
@@ -134,6 +139,7 @@ DELETE FROM kinmem_profiles         WHERE assistant_id = :assistant AND user_id 
 DELETE FROM kinmem_archive_topics   WHERE assistant_id = :assistant AND user_id = :user;
 DELETE FROM kinmem_compacted_events WHERE assistant_id = :assistant AND user_id = :user;
 DELETE FROM kinmem_batches          WHERE assistant_id = :assistant AND user_id = :user;
+DELETE FROM kinmem_write_pauses     WHERE assistant_id = :assistant AND user_id = :user;
 DELETE FROM kinmem_summaries        WHERE assistant_id = :assistant AND user_id = :user;
 -- Then delete the user's messages, or keep them: rows with aggregate_id set are not summarized again.
 COMMIT;
@@ -157,7 +163,7 @@ Kinmem is designed to sit inside the database your chat already uses. Steps 1–
 [PostgreSQL](schema/postgresql.sql) and [SQLite](schema/sqlite.sql) templates:
 
 1. Add `memory_context_only`, `reply_to`, `aggregate_id` and `keywords` to your message table.
-2. Add a summaries table and a queue table (shapes above).
+2. Add a summaries table, a queue table and a pause table for durable recovery (shapes above).
 3. Give `SQLiteProfileStore` the same connection, or implement `ProfileStore` on the same
    database (Postgres: three tables, `UPDATE … WHERE version = ?` for the version check; start
    a new profile at a version no earlier profile of that user had, for example from a sequence).

@@ -12,6 +12,7 @@ python -m pip install -e '.[test,providers]' build
 python -m pytest
 python examples/quickstart.py
 python examples/sqlite_chat.py
+python examples/recover_memory.py
 python -m build
 ```
 

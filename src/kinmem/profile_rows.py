@@ -246,12 +246,14 @@ class ProfileHandles:
             return response, 0
         repaired = 0
 
-        def original(value):
+        def original(value, *, repair=True):
             nonlocal repaired
             if not isinstance(value, str):
                 return value
             if value in back:
                 return back[value]
+            if not repair:
+                return value
             close = [handle for handle in _near(value) if handle != value and handle in back]
             if len(value) == 5 and len(close) == 1:
                 repaired += 1
@@ -265,7 +267,9 @@ class ProfileHandles:
                 if "target" in edit:
                     edit["target"] = original(edit["target"])
                 if isinstance(edit.get("sources"), list):
-                    edit["sources"] = [original(source) for source in edit["sources"]]
+                    # The extra-date repair requires an exact source, never a spelling repair.
+                    exact = edit.get("action") == "append_event" and "date" in edit
+                    edit["sources"] = [original(source, repair=not exact) for source in edit["sources"]]
             edits.append(edit)
         return {**response, "edits": edits}, repaired
 

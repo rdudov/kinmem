@@ -18,9 +18,8 @@ def parse_write_reply(text: str) -> dict:
         fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", text, re.S | re.I)
         if not fence:
             raise ValueError("invalid JSON fence")
-        result = json.loads(fence[1], object_pairs_hook=_unique_fields)
-    else:
-        result = json.loads(text)
+        text = fence[1]
+    result = json.loads(text, object_pairs_hook=_unique_fields)
     if not isinstance(result, dict):
         raise ValueError("expected a JSON object")
     return result

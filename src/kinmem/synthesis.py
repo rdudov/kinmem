@@ -7,23 +7,36 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import date
+from typing import Callable
 
 from .contracts import (ARCHIVE_LOOKUP_FAILED, ARCHIVE_OVERLAP, CONFLICT, EMPTY_REPLY, EVICTION_PLAN_UNAVAILABLE,
                         FAILURES_EXHAUSTED, INVALID_EDIT, PROFILE_CAPACITY, PROFILE_UNAVAILABLE, QUEUE_CHANGED, READER, SERVICE, STRONG,
                         UNEXPECTED_ERROR, UNPARSABLE, WRITER, MemorySettings, ModelCall, ModelGateway,
-                        ProfileConflict, ProfileStore, Today, EventSink, no_events)
+                        ProfileConflict, ProfileStore, ProfileWriteRefused, QueueState, RecoveryQueue,
+                        Today, EventSink, no_events)
 from .text import MEMORY_START, MEMORY_END, parse_write_reply
 from .provenance import compact_spans, db_source_ids, memory_diagnostics, source_span
-from .profile_eviction import TOPIC_BYTES, TOPICS_PER_LOOKUP, lookup_topics, plan_eviction, topic_id
+from .profile_eviction import TOPIC_BYTES, TOPICS_PER_LOOKUP, eviction_candidates, lookup_topics, plan_eviction, topic_id
 from .profile_rows import (EVENTS_SHOWN, SELECTION_PROMPT, ProfileHandles, base_rows, keyword_rows,
                            parse_selection, selection_input)
 from .profile_updates import UPDATE_PROMPT, InvalidEdit, apply_edits, profile_for_update, update_input
 
 
+from .recovery import (BatchOutcome, DrainResult, _DependencyUnavailable, _LimitReached, _WriteCalls, _next_pause)
+
+
 logger = logging.getLogger(__name__)
+
+
+def _sqlite_busy(exc: Exception) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    return isinstance(exc, sqlite3.OperationalError) and code is not None and (
+        code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    )
 
 
 class ProfileCapacityError(ValueError):
@@ -305,7 +318,8 @@ Good summary
 
     def __init__(self, store: ProfileStore, user_id: str, gateway: ModelGateway, *,
                  settings: MemorySettings | None = None, today: Today | None = None,
-                 events: EventSink | None = None) -> None:
+                 events: EventSink | None = None, clock: Callable[[], float] | None = None,
+                 monotonic: Callable[[], float] = time.monotonic) -> None:
         self._store = store
         self._owner = str(user_id)
         self.gateway = gateway
@@ -315,7 +329,9 @@ Good summary
         self._version: int | None = None
         self._writing = False
         self._reload_if_changed()
-        self._capacity_stall = None
+        self._legacy_pause = None
+        self._clock = clock
+        self._monotonic = monotonic
         self._history_compaction_failures = 0
         self._next_history_compaction_at = 0.0
         self.raw_history_input_tokens = max(1_000, self.settings.raw_history_input_tokens)
@@ -344,102 +360,257 @@ Good summary
         self.tracks = {item["id"]: item for item in payload.get("tracks") or []}
         self._version = version
 
-    async def update_from_compression(self, user_id: str, database) -> None:
-        """Process the oldest committed L1 batch off the answer path.
-
-        Updates and compaction of this handle never overlap; a call made while either runs
-        returns at once. A write from anywhere else is caught by the store's version check,
-        and the batch is then prepared again on the fresh profile.
-        """
+    def _check_queue(self, user_id, database) -> None:
         self._check_owner(user_id)
         if getattr(database, "assistant_id", None) != self._store.assistant_id:
             raise PermissionError("The conversation log belongs to another assistant")
-        if self._writing:
-            return
-        self._writing = True
-        try:
-            await self._update_from_compression(user_id, database)
-        finally:
-            self._writing = False
-        if self._history_compaction_due():
+
+    def query_memory_queue(self, user_id: str, database) -> QueueState:
+        """Inspect the queue without a model call. Legacy queues report unknown totals."""
+        self._check_queue(user_id, database)
+        if isinstance(database, RecoveryQueue):
+            return database.query_memory_queue(user_id)
+        return QueueState(None, pause=self._legacy_pause)
+
+    async def update_from_compression(self, user_id: str, database) -> None:
+        """Process up to one committed batch using the same recovery path as a drain."""
+        result = await self.drain_query_memory(user_id, database, max_batches=1)
+        healthy = result.queue.pause is None and result.stop in {"empty", "no_ready", "batch_limit"} and not any(
+            outcome.recovered_space for outcome in result.outcomes
+        )
+        if healthy and self._history_compaction_due():
             await self.compact_histories()
 
-    async def _update_from_compression(self, user_id: str, database) -> None:
-        reason = None
-        for _attempt in range(self.PROFILE_CONFLICT_ATTEMPTS):
-            load_error = None
-            try:
-                self._reload_if_changed()
-            except Exception as exc:
-                load_error = exc
-            queued = database.next_query_memory_batch(user_id)
-            if queued is None:
-                return
+    async def drain_query_memory(self, user_id: str, database, *, max_batches: int = 8,
+                                 max_calls: int = 24, max_seconds: float = 240) -> DrainResult:
+        """Process ready FIFO batches on the caller's schedule, subject to all three limits.
+
+        Cancellation propagates. A budget exit leaves the unacknowledged head intact.
+        A host with multiple entry points must serialize a profile before starting this call.
+        """
+        self._check_queue(user_id, database)
+        if max_batches < 1 or max_calls < 0 or not 0 < max_seconds < float("inf"):
+            raise ValueError("Invalid memory drain budget")
+        if self._writing:
+            return DrainResult((), "busy", 0, QueueState(None))
+        calls = _WriteCalls(self.gateway, max_calls, max_seconds, self._monotonic)
+        clock = self._clock or getattr(database, "clock", time.time)
+        outcomes = []
+        queue = QueueState(None)
+        self._writing = True
+        try:
+            while True:
+                queue = self.query_memory_queue(user_id, database)
+                if queue.pending == 0:
+                    stop = "empty"
+                    break
+                if len(outcomes) >= max_batches:
+                    stop = "batch_limit"
+                    break
+                calls.check_time()
+                now = clock()
+                if queue.retry_at is not None and queue.retry_at > now:
+                    stop = "deferred"
+                    break
+                if queue.pause and queue.pause.kind == "capacity" and not self._capacity_recovered(queue.pause):
+                    pause = _next_pause("capacity", queue.pause.reason, now, queue.pause,
+                                        free_bytes=queue.pause.free_bytes, candidates=queue.pause.candidates)
+                    if self._transition(database, user_id, None, queue.pause, pause):
+                        self._report_pause(pause, now)
+                    queue = self.query_memory_queue(user_id, database)
+                    stop = "deferred"
+                    break
+                queued = database.next_query_memory_batch(user_id)
+                if queued is None:
+                    stop = "no_ready"
+                    break
+                outcome, stop = await self._process_batch(user_id, database, queued, queue.pause, calls, clock)
+                if outcome is not None:
+                    outcomes.append(outcome)
+                if stop:
+                    queue = self.query_memory_queue(user_id, database)
+                    break
+        except _LimitReached as exc:
+            stop = exc.stop
+        except sqlite3.OperationalError as exc:
+            if not _sqlite_busy(exc):
+                raise
+            stop = "busy"
+        finally:
+            self._writing = False
+        return DrainResult(tuple(outcomes), stop, calls.calls, queue)
+
+    def _transition(self, database, user_id, queued, prior, pause, *, counted=False, drop=False, check=None) -> bool:
+        if isinstance(database, RecoveryQueue):
+            return database.transition_query_memory_batch(
+                user_id, queued, expected_pause=prior, pause=pause, count_failure=counted, drop=drop, check=check)
+        if queued is not None:
+            batch, rows = queued
+            if check is not None:
+                check()
+            if drop:
+                if not database.finish_query_memory_batch(user_id, batch, rows, lambda: None):
+                    return False
+            else:
+                database.defer_query_memory_batch(user_id, batch["token"], count_failure=counted)
+        self._legacy_pause = pause
+        return True
+
+    def _check_version(self, version) -> None:
+        loaded = self._store.load_profile(self._owner)
+        if loaded is None or loaded[1] != version:
+            raise ProfileConflict
+
+    def _capacity_state(self):
+        chunks = [(track["id"], chunks) for track in self.tracks.values()
+                  if (chunks := self._compaction_chunks(track))]
+        movable = eviction_candidates((self.records, self.tracks, self.core_ids), self.HISTORY_COMPACTION_MIN_EVENTS)
+        options = [chunks, movable, self._stored_payload.get("archive_topics", [])] if chunks or any(movable) else None
+        signature = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest() if options else None
+        return self.MAX_ACTIVE_STORE_BYTES - self._compact_payload_bytes(), signature
+
+    def _capacity_recovered(self, pause) -> bool:
+        try:
+            self._reload_if_changed()
+        except (_NoProfile, ValueError):
+            return False
+        free, candidates = self._capacity_state()
+        return free > pause.free_bytes or (candidates is not None and candidates != pause.candidates)
+
+    def _report_pause(self, pause, now):
+        prolonged = now - pause.started_at >= 3600
+        self._report("paused", reason=pause.reason, retry_at=pause.retry_at, checks=pause.checks, prolonged=prolonged)
+        if prolonged:
+            logger.warning("Query-memory processing remains paused: %s", pause.reason)
+
+    async def _process_batch(self, user_id, database, queued, prior, calls, clock):
+        token = queued[0]["token"]
+        reason = QUEUE_CHANGED
+        recovery_attempted = False
+        recovered = False
+        for _attempt in range(self.PROFILE_CONFLICT_ATTEMPTS + 1):
             batch, rows = queued
             if batch["failures"] >= self.settings.max_failures:
-                # Exhausted before this call, e.g. after max_failures was lowered: drop it
-                # unprepared. The host keeps no reason, so the last one is not known here.
-                self._drop(user_id, database, batch, rows, batch["failures"], FAILURES_EXHAUSTED)
-                return
-            token = batch["token"]
-            version = self._version
-            prepared = None
-
-            def publish():
-                if prepared is not None:
-                    payload, entries = prepared
-                    self._version = None    # reload whatever the host transaction leaves behind
-                    self._store.save_profile(user_id, payload, version, topics=entries)
-
+                outcome = self._record_failure(user_id, database, queued, prior, None, FAILURES_EXHAUSTED,
+                                               batch["failures"], drop=True)
+                return outcome, None if outcome else "no_progress"
+            version = None
             try:
-                if load_error is not None:
-                    raise _BatchFailed(PROFILE_UNAVAILABLE) from load_error
-                if self._capacity_stall == (token, version):
-                    raise ProfileCapacityError
+                try:
+                    self._reload_if_changed()
+                except (_NoProfile, ValueError) as exc:
+                    raise _BatchFailed(PROFILE_UNAVAILABLE) from exc
+                version = self._version
                 messages, evidence = update_input(rows["new"], rows["previous"])
-                if evidence:
-                    prepared = await self._prepare_profile_update(user_id, messages, evidence)
+                try:
+                    prepared = await self._prepare_profile_update(user_id, messages, evidence, calls) if evidence else None
+                except ProfileCapacityError as exc:
+                    self._check_version(version)
+                    if recovery_attempted or type(exc) is not ProfileCapacityError:
+                        raise
+                    recovery_attempted = True
+                    recovery = self._compaction_report()
+                    await self._compact_histories(recovery, calls, recovery=True)
+                    if recovery["status"] == "conflict" or (
+                            recovery["status"] != "compacted" and self._version != version):
+                        raise ProfileConflict
+                    if recovery["status"] != "compacted":
+                        raise
+                    # Reread the head and sources as well as the new profile. Never reuse edits.
+                    recovered = True
+                    fresh = database.next_query_memory_batch(user_id)
+                    if fresh is None or fresh[0]["token"] != token:
+                        return None, "no_progress"
+                    queued = fresh
+                    continue
+                calls.check_time()
+
+                def publish():
+                    if prepared is None:
+                        self._check_version(version)
+                    else:
+                        payload, entries = prepared
+                        self._version = None  # reload whatever the host transaction leaves behind
+                        self._store.save_profile(user_id, payload, version, topics=entries)
+
                 if database.finish_query_memory_batch(user_id, batch, rows, publish):
-                    return
+                    self._legacy_pause = None
+                    status = "written" if prepared is not None else "acknowledged"
+                    return BatchOutcome(status, batch["id"], failures=batch["failures"], recovered_space=recovered), None
                 reason = QUEUE_CHANGED
             except ProfileConflict:
                 reason = CONFLICT
+            except (_DependencyUnavailable, ProfileWriteRefused) as exc:
+                now = clock()
+                if isinstance(exc, _DependencyUnavailable):
+                    pause = _next_pause("service", exc.failure.reason, now, prior, retry_after=exc.failure.retry_after)
+                else:
+                    pause = _next_pause("host", "host_write_refused", now, prior)
+                return self._pause_batch(user_id, database, queued, prior, pause, now)
+            except (_LimitReached, sqlite3.Error):
+                raise
             except Exception as exc:
-                if type(exc) is ProfileCapacityError:
-                    # Retries of this batch skip the model while the profile stays the same.
-                    self._capacity_stall = token, version
-                self._failed(user_id, database, batch, rows, exc)
-                return
-        # Prepared again on fresh data each time and still overtaken. Not the batch's fault,
-        # so no failure is counted and it is never dropped for this; the host sees the event.
-        database.defer_query_memory_batch(user_id, token, count_failure=False)
-        logger.warning("Query-memory batch %s deferred: %s %d times in a row", batch["id"], reason,
-                       self.PROFILE_CONFLICT_ATTEMPTS)
-        self._report("deferred", batch_id=batch["id"], reason=reason, failures=batch["failures"], counted=False)
+                calls.check_time()
+                now = clock()
+                pause = None
+                if isinstance(exc, ProfileCapacityError):
+                    free, candidates = self._capacity_state()
+                    pause = _next_pause("capacity", _failure_reason(exc), now, prior,
+                                        free_bytes=free, candidates=candidates)
+                return self._count_failure(user_id, database, queued, prior, pause, exc, version, now)
 
-    def _failed(self, user_id: str, database, batch, rows, exc: Exception) -> None:
-        """Count a failure of the head batch: defer it, or drop it unwritten at max_failures."""
+            if recovered or _attempt + 1 >= self.PROFILE_CONFLICT_ATTEMPTS:
+                break
+            fresh = database.next_query_memory_batch(user_id)
+            if fresh is None or fresh[0]["token"] != token:
+                return None, "no_progress"
+            queued = fresh
+        if not self._transition(database, user_id, queued, prior, None):
+            return None, "no_progress"
+        logger.warning("Query-memory batch %s deferred: %s %d times in a row", batch["id"], reason, _attempt + 1)
+        self._report("deferred", batch_id=batch["id"], reason=reason, failures=batch["failures"], counted=False)
+        return BatchOutcome("deferred", batch["id"], reason, batch["failures"]), "no_progress"
+
+    def _pause_batch(self, user_id, database, queued, prior, pause, now):
+        batch, _ = queued
+        if not self._transition(database, user_id, queued, prior, pause):
+            return None, "no_progress"
+        self._report_pause(pause, now)
+        self._report("deferred", batch_id=batch["id"], reason=pause.reason, failures=batch["failures"], counted=False)
+        return BatchOutcome("deferred", batch["id"], pause.reason, batch["failures"]), "deferred"
+
+    def _count_failure(self, user_id, database, queued, prior, pause, exc, version, now):
+        failures = queued[0]["failures"] + 1
         reason = _failure_reason(exc)
         detail = f" ({type(exc).__name__})" if reason == UNEXPECTED_ERROR else ""
-        failures = batch["failures"] + 1
-        if failures < self.settings.max_failures:
-            database.defer_query_memory_batch(user_id, batch["token"], count_failure=True)
+        drop = failures >= self.settings.max_failures
+        try:
+            outcome = self._record_failure(user_id, database, queued, prior, pause, reason, failures,
+                                           counted=True, drop=drop, detail=detail, version=version)
+        except ProfileConflict:
+            return None, "no_progress"
+        if outcome is None:
+            return None, "no_progress"
+        if pause is not None:
+            self._report_pause(pause, now)
+        return outcome, "deferred" if pause or not drop else None
+
+    def _record_failure(self, user_id, database, queued, prior, pause, reason, failures, *,
+                        drop, counted=False, detail="", version=None):
+        check = (lambda: self._check_version(version)) if version is not None else None
+        if not self._transition(database, user_id, queued, prior, pause, counted=counted, drop=drop, check=check):
+            return None
+        batch, rows = queued
+        if not drop:
             logger.warning("Query-memory batch %s deferred, failure %d of %d: %s%s", batch["id"], failures,
                            self.settings.max_failures, reason, detail)
             self._report("deferred", batch_id=batch["id"], reason=reason, failures=failures, counted=True)
-            return
-        self._drop(user_id, database, batch, rows, failures, reason, detail)
-
-    def _drop(self, user_id: str, database, batch, rows, failures: int, reason: str, detail: str = "") -> None:
-        """Acknowledge the head batch without publishing anything, then log and report it."""
-        # If the head moved or its messages changed, it is no longer the batch that failed:
-        # leave it for the next call to prepare.
-        if not database.finish_query_memory_batch(user_id, batch, rows, lambda: None):
-            return
+            return BatchOutcome("deferred", batch["id"], reason, failures)
         message_ids = [row["id"] for row in rows["new"] if row is not None]
         logger.warning("Query-memory batch %s dropped after %d failures: %s%s; messages %s", batch["id"],
                        failures, reason, detail, message_ids)
         self._report("dropped", batch_id=batch["id"], reason=reason, failures=failures, message_ids=message_ids)
+        return BatchOutcome("dropped", batch["id"], reason, failures)
 
     def _report(self, event: str, **fields) -> None:
         try:
@@ -447,13 +618,15 @@ Good summary
         except Exception:
             logger.exception("Could not report a memory.profile event")
 
-    async def _prepare_profile_update(self, user_id, messages, evidence):
+    async def _prepare_profile_update(self, user_id, messages, evidence, calls):
         index = self._stored_payload.get("archive_topics", [])
         restored = {}
         if index:
             try:
-                topic_ids, _ = await lookup_topics(self.gateway, user_id, messages, index)
+                topic_ids, _ = await lookup_topics(calls, user_id, messages, index)
                 restored = self._read_topics(topic_ids, index)
+            except (_DependencyUnavailable, _LimitReached, sqlite3.Error):
+                raise
             except Exception as exc:
                 raise _BatchFailed(ARCHIVE_LOOKUP_FAILED) from exc
         records, tracks = self._with_topics(restored, self.records, self.tracks)
@@ -462,19 +635,21 @@ Good summary
             raise _BatchFailed(ARCHIVE_OVERLAP)
         rows = None
         if self.settings.profile_row_selection:
-            rows = await self._select_profile_rows(user_id, messages, records, tracks)
+            rows = await self._select_profile_rows(user_id, messages, records, tracks, calls)
         # The profile goes first: consecutive batches then share it as a cached prompt prefix.
         # The reply is plain JSON without json_schema, as on the measured route.
         request = {"memory_store": profile_for_update(
             records, tracks, self.core_ids, rows=rows, events_shown=EVENTS_SHOWN), **messages}
         handles = ProfileHandles(self._stored_payload.get("row_handles"))
         request, back = handles.relabel(request)
-        call = await self.gateway.complete(ModelCall(
+        call = await calls.complete(ModelCall(
             prompt=json.dumps(request, ensure_ascii=False, separators=(",", ":")),
             temperature=0.0, system_prompt=UPDATE_PROMPT, purpose="memory_profile_update",
             user_id=user_id, model_class=WRITER, max_tokens=self.PROFILE_WRITER_MAX_TOKENS,
             timeout=self.PROFILE_WRITER_TIMEOUT,
         ))
+        if call.truncated:
+            raise _BatchFailed(UNPARSABLE)
         if not (call.content or "").strip():
             raise _BatchFailed(EMPTY_REPLY)
         try:
@@ -508,11 +683,15 @@ Good summary
             target = int(self.HISTORY_COMPACTION_TARGET * self.MAX_ACTIVE_STORE_BYTES)
             try:
                 topics, planned = await plan_eviction(
-                    self.gateway, user_id, proposal, (records, tracks), index, size - target,
+                    calls, user_id, proposal, (records, tracks), index, size - target,
                     self.HISTORY_COMPACTION_MIN_EVENTS, user_name=self._stored_payload.get("user_name"),
                     report=lambda **fields: self._events("memory.eviction", "planned",
                                                          **{f"eviction_{k}": v for k, v in fields.items()}),
                 )
+            except _LimitReached as exc:
+                if exc.stop == "time_limit" or size > self.MAX_ACTIVE_STORE_BYTES:
+                    raise
+                topics, planned = [], {}
             except Exception as exc:
                 # A failed optional move can leave a fitting update intact.
                 logger.warning("Query-memory eviction plan failed: %s", type(exc).__name__)
@@ -530,10 +709,12 @@ Good summary
                 if self._active_bytes(payload) <= target:
                     break
         if self._active_bytes(payload) > self.MAX_ACTIVE_STORE_BYTES:
+            if WRITER in calls.failures:
+                raise _DependencyUnavailable(calls.failures[WRITER])
             raise ProfileCapacityError
         return payload, entries
 
-    async def _select_profile_rows(self, user_id, messages, records, tracks) -> list[str]:
+    async def _select_profile_rows(self, user_id, messages, records, tracks, calls) -> list[str]:
         """Rows the writer will see: protected and recent rows plus those the selection call names.
 
         An unusable selection reply (empty, cut off, not JSON) falls back to a keyword search;
@@ -541,12 +722,14 @@ Good summary
         """
         text, back = selection_input(messages, records, tracks)
         try:
-            call = await self.gateway.complete(ModelCall(
+            call = await calls.complete(ModelCall(
                 prompt=text, temperature=0.0, system_prompt=SELECTION_PROMPT, purpose="memory_profile_select",
                 user_id=user_id, model_class=WRITER, max_tokens=self.PROFILE_SELECTION_MAX_TOKENS,
                 timeout=self.PROFILE_SELECTION_TIMEOUT,
             ))
-            selected = parse_selection(call.content, back)
+            selected = parse_selection(call.content, back) if not call.truncated else None
+        except (_DependencyUnavailable, _LimitReached):
+            raise
         except Exception as exc:
             logger.warning("Query-memory row selection failed: %s", type(exc).__name__)
             selected = None
@@ -589,6 +772,14 @@ Good summary
         self._reload_if_changed()
         return self._compact_payload_bytes() >= self.HISTORY_COMPACTION_TRIGGER * self.MAX_ACTIVE_STORE_BYTES
 
+    @staticmethod
+    def _compaction_report():
+        return {
+            "status": "skipped", "compacted_tracks": 0, "rejected_tracks": 0,
+            "events_before": 0, "events_after": 0, "bytes_before": 0, "bytes_after": 0,
+            "archived_events": 0, "llm_call_ids": [],
+        }
+
     async def compact_histories(self) -> dict:
         """Merge old history events into dated period summaries until the store is near 70%.
 
@@ -596,17 +787,13 @@ Good summary
         replaced events are stored with the profile in one write, guarded by its version.
         Any failed check leaves that history as it was. Returns counts only.
         """
-        report = {
-            "status": "skipped", "compacted_tracks": 0, "rejected_tracks": 0,
-            "events_before": 0, "events_after": 0, "bytes_before": 0, "bytes_after": 0,
-            "archived_events": 0, "llm_call_ids": [],
-        }
+        report = self._compaction_report()
         if self._writing:
             report["status"] = "busy"
             return report
         self._writing = True
         try:
-            await self._compact_histories(report)
+            await self._compact_histories(report, self.gateway)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -632,7 +819,7 @@ Good summary
         )
         return report
 
-    async def _compact_histories(self, report: dict) -> None:
+    async def _compact_histories(self, report: dict, gateway, *, recovery=False) -> None:
         self._reload_if_changed()
         target = self.HISTORY_COMPACTION_TARGET * self.MAX_ACTIVE_STORE_BYTES
         estimate = report["bytes_before"] = report["bytes_after"] = self._compact_payload_bytes()
@@ -650,16 +837,21 @@ Good summary
         if not candidates:
             report["status"] = "nothing_to_compact"
             return
-        if estimate <= target:
+        if estimate <= target and not recovery:
             report["status"] = "below_target"
             return
         plans: dict[str, tuple[list[dict], list[dict], list[dict]]] = {}
+        if recovery:
+            # One compaction call and enough budget to prepare the head again.
+            gateway.require_calls(2 + bool(self._stored_payload.get("archive_topics"))
+                                  + self.settings.profile_row_selection)
+            candidates = candidates[:1]
         for track in candidates:
-            if estimate <= target:
+            if estimate <= target and not recovery:
                 break
             try:
-                plan = await self._compact_track(track, taken_ids, report)
-            except asyncio.CancelledError:
+                plan = await self._compact_track(track, taken_ids, report, gateway)
+            except (_DependencyUnavailable, _LimitReached):
                 raise
             except Exception as exc:
                 plan = None
@@ -706,11 +898,14 @@ Good summary
                 {**track, "timeline": applied[track["id"]]} if track["id"] in applied else track
                 for track in self.tracks.values()
             ]
+            bytes_before = self._compact_payload_bytes()
             bytes_after = self._compact_payload_bytes(new_tracks)
-            if bytes_after >= report["bytes_before"] or bytes_after > self.MAX_ACTIVE_STORE_BYTES:
+            if bytes_after >= bytes_before or bytes_after > self.MAX_ACTIVE_STORE_BYTES:
                 report["status"] = "rejected"
                 return
             try:
+                if recovery:
+                    gateway.check_time()
                 self._store.save_profile(self._owner, {**self._stored_payload, "tracks": new_tracks},
                                          self._version, compacted=archive_entries)
             except ProfileConflict:
@@ -725,6 +920,7 @@ Good summary
         report.update(
             status="compacted",
             compacted_tracks=len(applied),
+            bytes_before=bytes_before,
             bytes_after=bytes_after,
             events_after=sum(len(track.get("timeline") or []) for track in new_tracks),
             archived_events=sum(len(entry["replaced"]) for entry in archive_entries),
@@ -775,7 +971,7 @@ Good summary
         return first if first == last else f"{first}..{last}"
 
     async def _compact_track(
-        self, track: dict, taken_ids: set[str], report: dict
+        self, track: dict, taken_ids: set[str], report: dict, gateway
     ) -> tuple[list[dict], list[dict], list[dict]] | None:
         """Ask the strong model for one summary per chunk and check it before use."""
         chunks = self._compaction_chunks(track)
@@ -800,7 +996,7 @@ Good summary
                 for index, chunk in enumerate(chunks)
             ],
         }
-        call = await self.gateway.complete(ModelCall(
+        call = await gateway.complete(ModelCall(
             prompt=json.dumps(prompt, ensure_ascii=False, separators=(",", ":")),
             max_tokens=self.HISTORY_COMPACTION_MAX_TOKENS,
             temperature=0.0,
@@ -811,9 +1007,9 @@ Good summary
         ))
         if call.llm_call_id:
             report["llm_call_ids"].append(call.llm_call_id)
-        if not call.content:
+        if not call.content or call.truncated:
             raise ValueError("empty")
-        summaries = self._parse_selection(call.content).get("summaries")
+        summaries = parse_write_reply(call.content).get("summaries")
         if not isinstance(summaries, list):
             raise ValueError("structure")
         texts: dict[int, str] = {}

@@ -7,7 +7,7 @@ import pytest
 from kinmem import WRITER, ModelReply
 from kinmem.profile_eviction import INDEX_BYTES, TITLE_CHARS, build_blocks, packed, plan_eviction
 
-from conftest import profile_store
+from conftest import chat_log
 
 FILLER = "An earlier conversation about a past event. " * 88   # ~4 KB: one row per block
 
@@ -146,8 +146,10 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics():
     (records, _, _), _ = profile()
     records["core"] = {"id": "core", "subject": "Anna", "field": "name", "value": "Anna", "status": "current",
                        "dates": ["2026-01-01"], "source_ids": ["db:90"]}
-    profiles = profile_store({"user_name": "Anna", "core_ids": ["core"], "records": list(records.values()),
-                              "tracks": []})
+    log = chat_log()
+    profiles = log.profiles
+    profiles.create_profile("u", {"user_name": "Anna", "core_ids": ["core"], "records": list(records.values()),
+                                  "tracks": []})
 
     def writer(call):
         source = json.loads(call.prompt)["new_messages"][0]["id"]
@@ -164,10 +166,13 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics():
     events = []
     gateway = Writer(order_blocks, name_blocks)
     synth = Small(profiles, "u", gateway, events=lambda *a, **f: events.append((a, f)))
-    messages = {"new_messages": [{"id": "db:100", "date": "2026-07-01", "role": "user", "evidence": True,
-                                  "reply_to": None, "text": "I live in Leeds."}], "previous_messages": []}
-    payload, entries = await synth._prepare_profile_update("u", messages, {"db:100": "2026-07-01"})
-    assert entries and payload["archive_topics"]
+    source = log.append("u", "user", "I live in Leeds.", timestamp="2026-07-01")
+    log.save_l1_batch("u", "Anna moved.", [source], None, False, update_memory=True, previous_originals=[])
+    result = await synth.drain_query_memory("u", log)
+    assert result.outcomes[0].status == "written"
+    payload, _ = profiles.load_profile("u")
+    entries = profiles.load_topics("u", [topic["id"] for topic in payload["archive_topics"]])
+    assert entries
     assert all(t["title"].endswith("from the model") for t in payload["archive_topics"])
     titles_call, = [c for c in gateway.calls if c.purpose == "memory_profile_eviction_titles"]
     assert "Omit the user's own name (Anna)." in titles_call.system_prompt
@@ -177,7 +182,6 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics():
     assert fields["eviction_titled_by_code"] == 0 and fields["eviction_planned"] >= len(entries)
 
     # Persist the selected topic, then recover a specific card through a fresh reader.
-    profiles.save_profile("u", payload, synth._version, topics=entries)
     key = payload["archive_topics"][0]["id"]
     card = entries[key]["records"][0]
     assert card["id"] not in {row["id"] for row in profiles.load_profile("u")[0]["records"]}
@@ -195,6 +199,7 @@ async def test_writer_update_that_evicts_reports_who_named_the_topics():
     assert card["field"] in result.context
     assert any(span["source_ids"] == [int(card["source_ids"][0][3:])]
                and card["field"] in result.context[span["start"]:span["end"]] for span in result.provenance)
+    log.db.close()
 
 
 @pytest.mark.asyncio

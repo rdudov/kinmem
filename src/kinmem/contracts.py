@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Literal, Optional, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
 # Models
@@ -26,7 +26,7 @@ MODEL_CLASSES = frozenset({SERVICE, WRITER, READER, STRONG})
 class ModelCall:
     """One model request. `None` means "not passed": the host keeps its own default.
 
-    `timeout` is enforced by the host: an expired call must come back as an empty reply.
+    `timeout` is enforced by the host. An expired call can carry a ModelFailure.
     `json_schema`, when given, asks the host for structured output if its provider supports it.
     """
 
@@ -42,20 +42,31 @@ class ModelCall:
 
 
 @dataclass(frozen=True)
-class ModelReply:
-    """The model's text and the host's id for the call (for analytics; may be None).
+class ModelFailure:
+    """A confirmed dependency failure. Use stable codes without response bodies or credentials."""
 
-    Any provider failure, refusal or timeout is an empty `content`. A reply cut at
-    max_tokens is returned as it is: the library treats unparsable text per purpose.
+    reason: Literal["provider_timeout", "provider_network", "provider_rate_limit",
+                    "provider_unavailable", "provider_auth", "provider_billing", "provider_config"]
+    retry_after: float | None = None  # seconds from the response, if the provider supplied it
+
+
+@dataclass(frozen=True)
+class ModelReply:
+    """Text and optional analytics ID. Failure and truncation metadata are additive.
+
+    Legacy gateways can still return empty content. A truncated reply retains its text
+    for consumers that can use it; the profile writer requires a complete response.
     """
 
     content: str
     llm_call_id: Optional[int] = None
+    failure: ModelFailure | None = None
+    truncated: bool = False
 
 
 class ModelGateway(Protocol):
     async def complete(self, call: ModelCall) -> ModelReply:
-        """Run one call. Convert provider errors to empty replies."""
+        """Run one call and propagate cancellation. Preserve confirmed dependency failures."""
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +104,61 @@ class BatchQueue(Protocol):
         profile through the ProfileStore on the same transaction, delete the batch, commit and
         return True. If `publish` raises, roll back and let the exception propagate.
         """
+
+
+@dataclass(frozen=True)
+class RecoveryPause:
+    """Profile-level pause. It can outlive the head that caused it."""
+
+    kind: Literal["service", "capacity", "host"]
+    reason: str
+    retry_at: float
+    started_at: float
+    checks: int = 0
+    free_bytes: int | None = None
+    candidates: str | None = None
+
+
+@dataclass(frozen=True)
+class QueueState:
+    """FIFO status without reading queued message text."""
+
+    pending: int | None
+    head_id: int | None = None
+    head_retry_at: float | None = None
+    pause: RecoveryPause | None = None
+
+    @property
+    def retry_at(self) -> float | None:
+        if self.pending == 0:
+            return None
+        return max((at for at in (self.head_retry_at, self.pause.retry_at if self.pause else None)
+                    if at is not None), default=None)
+
+
+@runtime_checkable
+class RecoveryQueue(BatchQueue, Protocol):
+    """Optional durable recovery extension. All times use the host's epoch clock."""
+
+    def query_memory_queue(self, user_id: str) -> QueueState:
+        """Read total backlog, FIFO head and profile pause together."""
+
+    def transition_query_memory_batch(
+        self, user_id: str, queued: tuple[dict, dict] | None, *,
+        expected_pause: RecoveryPause | None, pause: RecoveryPause | None,
+        count_failure: bool = False, drop: bool = False, check: Callable[[], None] | None = None,
+    ) -> bool:
+        """Atomically compare pause, head and sources, then defer or acknowledge unwritten.
+
+        With no queued snapshot, only compare and update the pause. With a queued snapshot
+        and no new pause, use the normal retry delay unless dropping. A successful ordinary
+        finish must clear the pause in the same transaction as the acknowledgment.
+        Run `check`, when supplied, after comparison and before any change.
+        """
+
+
+class ProfileWriteRefused(Exception):
+    """A host declined publication inside its transaction. Its policy stays with the host."""
 
 
 class TurnNotLogged(ValueError):

@@ -35,6 +35,7 @@ jobs:
           python -m pytest -rs
           python examples/quickstart.py
           python examples/sqlite_chat.py
+          python examples/recover_memory.py
       - name: With the providers extra
         run: |
           wheel=$(echo dist/*.whl)

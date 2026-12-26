@@ -92,7 +92,8 @@ itself, bare or inside one Markdown code fence.
 Implement `async complete(call: ModelCall) -> ModelReply`
 ([rules](REFERENCE.md#modelgateway-protocol)). Map each `call.model_class` to a model your
 endpoint supports and set the reasoning level there: `ModelCall` has no reasoning field.
-Route by `call.purpose` if one class needs to be split. Return an empty reply on any failure.
+Route by `call.purpose` if one class needs to be split. Preserve confirmed outages and
+Retry-After with `ModelFailure` so they pause queue work without spending edit attempts.
 
 ## What the defaults already fix
 

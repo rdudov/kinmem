@@ -44,11 +44,17 @@ class OpenRouter(Adapter):
         usage = body.get("usage") or {}
         # OpenRouter can report a failure in a 200 body, at the top or on the choice.
         if isinstance(body.get("error"), dict):
-            return Answer("", None, usage, f"provider_error:{body['error'].get('code')}")
+            return _reported_error(body["error"], usage)
         choice, message = first_choice(body)
         if isinstance(choice.get("error"), dict):
-            return Answer("", choice.get("finish_reason"), usage, f"provider_error:{choice['error'].get('code')}")
+            return _reported_error(choice["error"], usage, choice.get("finish_reason"))
         finish_reason = choice.get("finish_reason")
         refused = "content_filter" if finish_reason == "content_filter" else (
             "refusal" if message.get("refusal") else None)
         return Answer(message.get("content") or "", finish_reason, usage, refused)
+
+
+def _reported_error(error: dict, usage: dict, finish_reason: str | None = None) -> Answer:
+    code = error.get("code")
+    return Answer("", finish_reason, usage, "provider_error",
+                  error_status=code if type(code) is int else None)

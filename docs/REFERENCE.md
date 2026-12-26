@@ -128,24 +128,33 @@ propagate. The library sets **no overall deadline**: wrap the call, for example 
 async update_from_compression(user_id: str, database: ConversationLog) -> None
 ```
 
-Takes the head batch of the user's queue and turns it into profile edits:
-`memory_archive_lookup` (if the profile has archive topics), optionally
-`memory_profile_select`, then `memory_profile_update`, and, when the profile passes 80% of its
-budget, `memory_profile_eviction` and `memory_profile_eviction_titles`. The profile and the
-acknowledgment of the batch are written in one transaction through
-`database.finish_query_memory_batch`. Failures are counted, retried and finally dropped as
-described in [Mechanism: when a batch fails](MECHANISM.md#when-a-batch-fails); they do not raise.
+Runs the same recovery path as `drain_query_memory` for one head and keeps the original
+`None` return. `ContextCompressor.compress_context_background` calls it after a turn. In a
+healthy pass it can also run the existing best-effort maintenance compaction when the active
+profile exceeds 90%. The log must belong to the same assistant and the handle to this user.
 
-Processes **one** batch per call. `ContextCompressor.compress_context_background` calls it
-for you after each summary; call it yourself (for example from a periodic job) to drain a
-queue that has more than one ready batch. A call made while an update or compaction of the
-same handle is running returns at once.
+#### `drain_query_memory` and `query_memory_queue` — bounded recovery
 
-Raises `PermissionError` if `user_id` is not the handle's user or `database.assistant_id`
-is not the store's assistant. Errors of `next_query_memory_batch` propagate.
+```python
+async drain_query_memory(user_id: str, database: BatchQueue, *, max_batches: int = 8,
+                         max_calls: int = 24, max_seconds: float = 240) -> DrainResult
+def query_memory_queue(user_id: str, database: BatchQueue) -> QueueState
+```
 
-After the update it runs `compact_histories` when the active stories exceed 90% of the
-budget.
+| Result | Meaning |
+| --- | --- |
+| `outcomes` | Ordered `BatchOutcome` values: `written` (profile and acknowledgment committed together), `acknowledged` (valid empty edit list or no usable evidence), `dropped` (attempts exhausted), or `deferred`. Each includes batch ID, reason if any, counted failures and whether it wrote after recovering space in this pass. If your connection already has a transaction, its caller still owns the commit. |
+| `calls` | Model calls started during the pass, across all stages, including compaction and re-preparation. |
+| `stop` | `empty`, `no_ready`, `busy`, `deferred`, `no_progress`, `batch_limit`, `call_limit`, or `time_limit`. Cancellation propagates to the caller. |
+| `queue` | `QueueState`: total `pending` when supported, `head_id`, `head_retry_at`, optional `pause`, and the earliest useful scheduled check `retry_at` in host epoch seconds. A contended call can have unknown status. |
+
+Both methods check user and assistant ownership. An older queue supplies no count or
+head deadline. Its profile-level recovery pause lives only on the current handle.
+`SQLiteConversationLog` implements durable recovery. A host may pass `clock=` to
+`QueryMemorySynthesizer` or `QueryMemoryStores` if its queue keeps time without exposing
+`database.clock`; otherwise the synthesizer uses that clock or the system epoch clock.
+`monotonic=` supplies elapsed time for the budget. Schedule calls as described in the
+[integration guide](INTEGRATION.md#schedule-queue-recovery).
 
 #### `compact_histories` — shorten long stories
 
@@ -413,6 +422,8 @@ class ModelCall:
 class ModelReply:
     content: str
     llm_call_id: int | None = None      # your ID of the call, for analytics; optional
+    failure: ModelFailure | None = None
+    truncated: bool = False
 ```
 
 ### `ModelGateway` (protocol)
@@ -424,10 +435,11 @@ class ModelGateway(Protocol):
 
 Rules for an implementation:
 
-- Return `ModelReply("")` on any provider error, refusal, safety stop or timeout. Do not
-  raise: an exception from `complete` is treated as a failure of the calling step (a counted
-  `unexpected_error` on the write path, a fallback on the read path).
-- Return a reply cut at `max_tokens` as received. The library decides what to do with it.
+- Use `ModelFailure(reason, retry_after=None)` in an empty reply for confirmed dependency
+  failures. `retry_after` is a delay in seconds. Use the `provider_*` reason codes below.
+  Return an ordinary empty reply for refusals and unusable answers without a confirmed
+  dependency failure. Propagate cancellation.
+- Return the text cut at `max_tokens` with `truncated=True`. The profile writer rejects it.
 - Respect `timeout` when it is set. `memory_profile_update` sets 120 s,
   `memory_profile_select` 60 s, the eviction calls 90 s; the others leave it to you.
 - Send `json_schema` only if your provider supports it. The library parses every JSON reply
@@ -508,6 +520,24 @@ messages.
 
 The library calls `finish_query_memory_batch` with a `publish` that writes nothing to **drop**
 a batch. You never delete batches yourself and need no attempt limit of your own.
+
+### `RecoveryQueue`
+
+`RecoveryQueue` extends `BatchQueue`, which old host implementations can keep using.
+`query_memory_queue(user_id)` returns one coherent `QueueState` without loading message text.
+`transition_query_memory_batch(user_id, queued, *, expected_pause, pause, count_failure=False,
+drop=False, check=None)` atomically compares the previous pause, full head snapshot and
+source rows. Execute `check`, if supplied, inside the transaction before changing state.
+Apply the requested defer or unwritten acknowledgment, and replace the old pause in the same
+transaction. When `queued` is None, compare and update only the pause. A successful
+`finish_query_memory_batch` clears the pause with the acknowledgment. Return False
+on stale state so a superseded attempt changes nothing. Follow the reference SQLite
+implementation or keep compatible semantics on your own database.
+
+`RecoveryPause` is keyed by assistant and user. It carries a kind (`service`, `capacity` or
+`host`), reason, next check time, start time, check count and optional capacity measurements.
+It carries no message or provider response text. A host can raise `ProfileWriteRefused`
+while publishing to roll back and enter a `host_write_refused` pause without consuming an attempt.
 
 ### `ProfileStore`
 
@@ -697,19 +727,19 @@ Catch and log inside the callback if your sink can fail.
 | --- | --- | --- |
 | `("memory.profile", "deferred")` | `batch_id`, `reason`, `failures`, `counted` | A batch is put back for a later retry. `failures` is the count after this attempt. |
 | `("memory.profile", "dropped")` | `batch_id`, `reason`, `failures`, `message_ids` | A batch is acknowledged without writing; its facts are lost from the profile. `message_ids` are the IDs of its `new` rows. |
+| `("memory.profile", "paused")` | `reason`, `retry_at`, `checks`, `prolonged` | A durable or current-handle pause starts or is rechecked. `prolonged` is true from one hour. |
 | `("memory.eviction", "planned")` | `eviction_blocks`, `eviction_order`, `eviction_order_by_code`, `eviction_titles`, `eviction_shown`, `eviction_planned`, `eviction_titled_by_model`, `eviction_titled_by_code` | Archive moves were planned; `eviction_order` and `eviction_titles` are `"model"` or `"code"` (fallback). |
 | `("memory.raw_input", "prepared")` | `memory_source_ids`, `memory_context_sha256`, `fragment_count`, `text_length` | Before the reader call: which rows it will see. |
 | `("memory.synthesis", "prepared")` | `memory_path`, `memory_fallback_reason`, `memory_context_sha256`, `memory_source_ids`, `memory_provenance`, `text_length` | A synthesized read finished (not emitted on the `raw` path). |
 | `("memory.l1", "backlog")` | `pending`, `compressing` | More unsummarized messages than one call should take: `compressing` of the `pending` oldest are summarized now (0 on the reply path). Run `ProfileBootstrap` for a user with a long history. |
-| `("kinmem.providers", "call")` | `provider`, `model`, `reasoning`, `purpose`, `model_class`, `user_id`, `outcome`, `max_tokens`, `finish_reason`, `refused`, `usage`, `latency_ms`, and on failure `error`, `http_status` | Every provider call. `outcome`: `ok`, `empty`, `truncated`, `reasoning_exhausted`, `refused`, `failed`. |
+| `("kinmem.providers", "call")` | `provider`, `model`, `reasoning`, `purpose`, `model_class`, `user_id`, `outcome`, `max_tokens`, `finish_reason`, `refused`, `usage`, `latency_ms`, and on failure `error`, `http_status`, `reason` | Every provider call. `outcome`: `ok`, `empty`, `truncated`, `reasoning_exhausted`, `refused`, `failed`. |
 
-**Reason codes** (`reason` of `deferred` and `dropped`, and of their log lines) are constants
-in `kinmem.contracts`:
+**Reason codes** used by the profile outcomes and logs:
 
 | Code | Counted | Meaning |
 | --- | --- | --- |
-| `empty_reply` | yes | The writer returned nothing (refusal, timeout, reasoning used the whole budget). |
-| `unparsable` | yes | The writer's reply is not one JSON object. |
+| `empty_reply` | yes | The writer returned nothing, with no confirmed service failure. |
+| `unparsable` | yes | The writer's reply is truncated or is not one complete JSON object with unique keys. |
 | `invalid_edit:<check>` | yes | An edit failed validation; `<check>` is one of `kinmem.profile_updates.INVALID_EDIT_CHECKS`. |
 | `archive_lookup_failed` | yes | The archive lookup reply was unusable, or the topics could not be read. |
 | `archive_overlap` | yes | A restored archive topic repeats rows of the active profile. |
@@ -719,6 +749,9 @@ in `kinmem.contracts`:
 | `unexpected_error` | yes | Any other exception; its class name is logged. |
 | `conflict` | no | Another writer changed the profile; after three in a row within one call the batch is deferred, still without counting a failure (`counted` false). |
 | `queue_changed` | no | The head was acknowledged elsewhere or a source message changed. |
+| `provider_timeout`, `provider_network`, `provider_rate_limit`, `provider_unavailable` | no | A confirmed service interruption. The retry delay grows from one to fifteen minutes and respects a longer Retry-After. |
+| `provider_auth`, `provider_billing`, `provider_config` | no | Service credentials, billing or configuration need attention. The retry delay grows from thirty minutes to two hours. |
+| `host_write_refused` | no | The host refused publication inside its transaction. The retry delay grows from five minutes to an hour. |
 | `failures_exhausted` | — | Only in `dropped`: the head already had `max_failures` failures when it was taken (for example after the setting was lowered). |
 
 The attempt whose counted failure brings `failures` to `max_failures` drops the batch at once,
@@ -788,9 +821,9 @@ keys of its providers are required. With `session=` all calls share your `aiohtt
 | `MEASURED_ROUTES`, `OPENROUTER_ROUTES` | The two presets, `{model_class: Route}`. Listed in [Models](MODELS.md). |
 | `ProviderGateway(routes, adapters)` | `ModelGateway` that sends each call to its class's route. Needs a route for every class and an adapter for every provider. |
 | `ADAPTERS` | `{"deepseek": DeepSeek, "gemini": Gemini, "openrouter": OpenRouter}`. |
-| `Adapter(api_key, *, base_url=None, session=None, default_timeout=180.0, events=no_events)` | Base class: one POST per call; `complete(call, route) -> ModelReply`. Every failure, refusal, safety stop or unexpected finish reason becomes `ModelReply("")`; a reply cut at the limit is returned as received. |
+| `Adapter(api_key, *, base_url=None, session=None, default_timeout=180.0, events=no_events)` | Base class: one POST per call; `complete(call, route) -> ModelReply`. Confirmed outages include `ModelFailure`. Refusals and other unusable answers still return empty text; cut replies carry `truncated=True`. |
 | `DeepSeek`, `Gemini`, `OpenRouter` | The three adapters. DeepSeek: Chat Completions, `reasoning_effort`, no schema sent. Gemini: native `generateContent`, `thinkingConfig.thinkingLevel`, schema as `responseJsonSchema`. OpenRouter: Chat Completions, `reasoning.effort`, `provider.require_parameters` and no fallbacks, schema as non-strict `json_schema`. |
-| `Answer(text, finish_reason, usage, refused=None)` | What an adapter's `parse` returns, before it becomes a `ModelReply`. For writing an adapter. |
+| `Answer(text, finish_reason, usage, refused=None, error_status=None)` | What an adapter's `parse` returns, before it becomes a `ModelReply`. For writing an adapter. |
 | `DEFAULT_TIMEOUT` | 180.0 seconds, used when a call has no `timeout`. |
 
 ## Code map
@@ -803,10 +836,11 @@ keys of its providers are required. With `session=` all calls share your `aiohtt
 | `l1.py` | Write, step 1: read the unsummarized turns, choose the old prefix (a backlog piece by piece), summarize it, store the summary and queue the batch; trigger the writer. | `ContextCompressor.compress_context_background`, `prepare_context`, `_pending_snapshot`, `_find_messages_to_compress`, `backlog_chunk`, `_create_level1_aggregate` |
 | `window.py` | Which exchanges stay verbatim; the durable source of a history item. | `filter_history_by_limits`, `source_id` |
 | `compression_prompts.py` | The L1 summary prompt. | `LEVEL1_COMPRESS_SYSTEM_PROMPT` |
-| `synthesis.py` | The profile handle. Write, step 2: take the head batch, prepare and publish the edit, count failures and drop. Compaction. Read: selection, archive, reader note, rendering with provenance. | `QueryMemoryStores`, `QueryMemorySynthesizer.update_from_compression`, `_prepare_profile_update`, `_failed`, `_drop`, `compact_histories`, `synthesize`, `_render`, `_raw_history_payload` |
+| `synthesis.py` | The profile handle. Write, step 2: take the head batch, prepare and publish the edit, count failures and drop. Compaction. Read: selection, archive, reader note, rendering with provenance. | `QueryMemoryStores`, `QueryMemorySynthesizer.update_from_compression`, `drain_query_memory`, `_process_batch`, `_prepare_profile_update`, `compact_histories`, `synthesize`, `_render`, `_raw_history_payload` |
 | `profile_updates.py` | The writer's prompt, what it sees, and validation of its edits. | `UPDATE_PROMPT`, `update_input`, `profile_for_update`, `apply_edits`, `InvalidEdit`, `INVALID_EDIT_CHECKS` |
 | `profile_rows.py` | Short handles for rows in writer requests; optional row selection with a keyword fallback. | `ProfileHandles`, `SELECTION_PROMPT`, `selection_input`, `parse_selection`, `keyword_rows` |
 | `profile_handle_words.txt` | Blocklist for generated handles: real words, including offensive ones on purpose, that a handle must not spell. Built from the BSD word lists (Webster's Second International, 1934) and hand-added transliterations; the comment above `_WORDS` in `profile_rows.py` has the sources and the rebuild. | read by `profile_rows` |
+| `recovery.py` | Per-pass results, counted model calls and backoff intervals. | `BatchOutcome`, `DrainResult` |
 | `profile_eviction.py` | Moving old rows into archive topics when the profile passes 80%; archive lookup before an edit. | `plan_eviction`, `lookup_topics`, `topic_id` |
 | `provenance.py` | Receipts for spans of the returned context. | `source_span`, `compact_spans`, `memory_diagnostics` |
 | `text.py` | Parsing JSON replies, file-block and memory markers, redacting inline images. | `parse_write_reply`, `PERSISTED_FILE_BLOCK` |

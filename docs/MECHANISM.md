@@ -145,37 +145,32 @@ safe to lose that task.
 
 ### When a batch fails
 
-```mermaid
-flowchart TD
-    H["next_query_memory_batch → head"] --> X{"failures ≥ max_failures?"}
-    X -- yes --> D0["drop: reason failures_exhausted"]
-    X -- no --> P["prepare and publish"]
-    P -- ok --> ACK["acknowledged, profile written"]
-    P -- "conflict / queue_changed" --> R{"3rd time in this call?"}
-    R -- no --> H
-    R -- yes --> DEF0["defer, not counted"]
-    P -- "any other failure" --> F["failures + 1"]
-    F --> Y{"failures = max_failures?"}
-    Y -- no --> DEF["defer, counted; retry after your interval"]
-    Y -- yes --> D["drop: acknowledge without writing"]
-```
+- An empty or malformed writer answer, invalid edit, or genuine capacity refusal counts
+  once for the head. On the third counted failure by default, Kinmem acknowledges it
+  without making a profile edit and reports a reason. The original conversation remains.
+  A valid empty edit list is a separate successful acknowledgment.
+- A version conflict or changed source snapshot spends no failure. Kinmem can prepare the
+  same head again from fresh rows, at most three conflict attempts in one pass. A busy
+  writer or moved head gives the host a stopping point.
+- On a confirmed dependency failure the head pauses without spending an attempt.
+  The host wakes the worker when the growing retry interval permits a probe, respecting
+  any longer provider Retry-After.
+- The writer first plans reversible archive moves when the proposal crosses 80% of the
+  active limit. If a valid proposal still exceeds the limit, one bounded maintenance attempt
+  can compact one eligible history. A measured reduction lets the writer reread the same
+  head, sources and profile version and prepare the edit once more. Original events and
+  source links survive compaction. Only the subsequent edit can produce a `written` outcome.
+- A capacity failure that cannot be resolved in the pass pauses the profile even if the
+  head is dropped. A due check compares the actual space and eligible archive or compaction
+  inputs. A timer or a new version with equivalent inputs spends no failures and issues
+  no model call. The next check backs off from five minutes to an hour. Genuine changes
+  can permit another bounded probe.
+- The writer parses one complete JSON object with unique keys, bare or fenced. The only edit
+  field repair is an extra `date` on `append_event` that exactly matches the date of its single
+  exact eligible source. The full edit list still passes the normal checks before publication.
 
-- **Counted failures** (an empty or unparsable reply, an invalid edit, a full profile, …):
-  the head is deferred until your retry time. At `MemorySettings.max_failures` (default 3)
-  the library **drops** it: it acknowledges the batch through `finish_query_memory_batch`
-  with a `publish` that writes nothing. The batch's facts never reach the profile; the
-  original messages stay in your log. Later batches proceed.
-- **Not counted**: a `conflict` (another writer changed the profile; the batch is prepared
-  again on fresh data) and `queue_changed` (the head or its rows changed). After three in a
-  row within one call the head is deferred without counting.
-- Each deferral and drop is logged at WARNING on `kinmem.synthesis` and reported as a
-  `("memory.profile", "deferred" | "dropped")` [event](REFERENCE.md#events-logs-and-reason-codes)
-  with a reason code. Watch `dropped`.
-
-A full profile is the case to watch: when protected rows (core records, corrections and their
-history) leave no room, every batch fails with `profile_capacity` and is dropped. The queue keeps
-moving, but new facts are lost until space is made. The library does not choose which personal
-history to delete.
+See [the integration guide](INTEGRATION.md#schedule-queue-recovery) for scheduling and
+[the reference](REFERENCE.md#events-logs-and-reason-codes) for outcomes and events.
 
 ## Read: before a reply
 

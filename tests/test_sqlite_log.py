@@ -239,3 +239,24 @@ def test_the_messages_before_one_cost_the_same_on_any_history_length():
             rows, work[length, name] = steps(db, lambda: log.get_messages_before("u", target, 4))
             assert [row["id"] for row in rows] == ids[ids.index(target) - 4:ids.index(target)][::-1]
     assert work[200, "old"] == work[4000, "old"] and work[200, "new"] == work[4000, "new"]
+
+
+def test_opening_old_sqlite_queue_keeps_existing_failure_count_and_retry(tmp_path):
+    from kinmem.sqlite_log import SCHEMA
+
+    path = tmp_path / "old.sqlite"
+    db = sqlite3.connect(path)
+    db.executescript(SCHEMA.split("CREATE INDEX IF NOT EXISTS kinmem_batches_fifo", 1)[0])
+    db.execute("INSERT INTO kinmem_batches(assistant_id,user_id,token,sources,failures,retry_at) "
+               "VALUES('demo','u','old-token','{\"new\":[],\"previous\":[]}',2,1234)")
+    db.commit()
+    db.close()
+
+    db = sqlite3.connect(path)
+    log = SQLiteConversationLog(db, "demo", clock=lambda: 1234)
+    state = log.query_memory_queue("u")
+    assert state.pending == 1 and state.retry_at == 1234 and state.pause is None
+    batch, _ = log.next_query_memory_batch("u")
+    assert batch["failures"] == 2 and batch["token"] == "old-token"
+    assert log.query_memory_queue("someone-else").pending == 0
+    db.close()

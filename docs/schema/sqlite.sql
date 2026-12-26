@@ -39,6 +39,15 @@ CREATE TABLE IF NOT EXISTS kinmem_batches(
     retry_at REAL NOT NULL DEFAULT 0
 );
 
+CREATE INDEX IF NOT EXISTS kinmem_batches_fifo ON kinmem_batches(assistant_id, user_id, id);
+-- A profile-level pause for hosts that implement RecoveryQueue.
+CREATE TABLE IF NOT EXISTS kinmem_write_pauses(
+    assistant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY(assistant_id, user_id)
+);
+
 -- 4. Kinmem's own tables (ProfileStore): cards and stories in the profile JSON, the archive,
 --    replaced story events. SQLiteProfileStore creates them itself if they are missing.
 CREATE TABLE IF NOT EXISTS kinmem_profiles(

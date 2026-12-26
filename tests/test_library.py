@@ -15,7 +15,7 @@ from kinmem import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, ContextCompr
                               QueryMemoryStores, QueryMemorySynthesizer, WindowSettings)
 from kinmem.window import filter_history_by_limits
 
-from conftest import profile_store
+from conftest import chat_log, profile_store
 
 SRC = Path(kinmem.__file__).parent
 
@@ -123,17 +123,22 @@ async def test_writer_with_and_without_row_selection(select):
                                       "sources": [source]}]}, ensure_ascii=False)
 
     gateway = Gateway({"memory_profile_select": '{"rows": ["T1"]}', "memory_profile_update": writer_reply})
-    synth = QueryMemorySynthesizer(store(), "u", gateway, settings=MemorySettings(profile_row_selection=select))
-    messages = {"new_messages": [{"id": "db:100", "date": "2026-02-01", "role": "user", "evidence": True,
-                                  "reply_to": None, "text": "Painted the boat."}], "previous_messages": []}
-    payload, entries = await synth._prepare_profile_update("u", messages, {"db:100": "2026-02-01"})
+    log = chat_log()
+    log.profiles.create_profile("u", store().load_profile("u")[0])
+    source = log.append("u", "user", "Painted the boat.", timestamp="2026-02-01")
+    log.save_l1_batch("u", "Boat maintenance", [source], None, False, update_memory=True, previous_originals=[])
+    synth = QueryMemorySynthesizer(log.profiles, "u", gateway, settings=MemorySettings(profile_row_selection=select))
+    result = await synth.drain_query_memory("u", log)
+    payload, _ = log.profiles.load_profile("u")
+    assert result.outcomes[0].status == "written"
     track, = [t for t in payload["tracks"] if t["id"] == "t1"]
     assert track["timeline"][-1]["event"] == "Painted the boat."
     assert [c.purpose for c in gateway.calls] == (["memory_profile_select"] if select else []) + ["memory_profile_update"]
     assert all(c.model_class == WRITER for c in gateway.calls)
     writer = gateway.calls[-1]
     assert (writer.max_tokens, writer.timeout, writer.temperature, writer.json_schema) == (12_000, 120, 0.0, None)
-    assert entries == {}
+    assert payload.get("archive_topics", []) == []
+    log.db.close()
 
 
 def test_stores_keep_users_apart():
