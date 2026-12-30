@@ -47,6 +47,10 @@ class EvictionPlanUnavailable(ProfileCapacityError):
     """The capacity decision could not be made on this attempt."""
 
 
+class VerifiedWriteTooLarge(ProfileCapacityError):
+    """The verified update needs more space than the active profile has."""
+
+
 class _NoProfile(LookupError):
     """The store holds no profile for this user."""
 
@@ -202,6 +206,8 @@ The joke stands on its own."""
     }
 
     MAX_CONTEXT_CHARS = 6500
+    CORE_HEADING = "CORE PROFILE AND RELEVANT RECORDS:"
+    CORRECTIONS_HEADING = "CORRECTIONS AND UPDATES:"
     MAX_QUERY_RECORDS = 8
     MAX_HISTORIES = 2
     MAX_EVENTS_PER_HISTORY = 8
@@ -666,7 +672,7 @@ Good summary
         request = {"memory_store": profile_for_update(
             records, tracks, self.core_ids, rows=rows, events_shown=EVENTS_SHOWN), **messages}
         handles = ProfileHandles(self._stored_payload.get("row_handles"))
-        request, back = handles.relabel(request)
+        request, back, event_handles, unique_handles = handles.relabel(request)
         call = await calls.complete(ModelCall(
             prompt=json.dumps(request, ensure_ascii=False, separators=(",", ":")),
             temperature=0.0, system_prompt=UPDATE_PROMPT, purpose="memory_profile_update",
@@ -681,10 +687,14 @@ Good summary
             reply = parse_write_reply(call.content)
         except ValueError as exc:
             raise _BatchFailed(UNPARSABLE) from exc
-        response, repaired = handles.translate(reply, back)
+        response, repaired, event_edits, all_exact = handles.translate(reply, back, event_handles, unique_handles)
         if repaired:
             logger.info("Query-memory profile update: %d handle(s) one letter off restored", repaired)
-        proposal = apply_edits(response, records, tracks, self.core_ids, evidence, self.MAX_COMPACT_EVENT_CHARS)
+        proposal, long_rows = apply_edits(
+            response, records, tracks, self.core_ids, evidence, self.MAX_COMPACT_EVENT_CHARS,
+            event_edits=event_edits, verified=getattr(call, "verified_profile_write", False) is True,
+            all_exact=all_exact,
+        )
         if not response["edits"]:
             return None
         new_records, new_tracks, core_ids = proposal
@@ -703,6 +713,11 @@ Good summary
         row_handles = handles.retained(new_records, new_tracks)
         payload = self._profile_payload(proposal, index, row_handles)
         size = self._active_bytes(payload)
+        if long_rows:
+            if size > self.MAX_ACTIVE_STORE_BYTES:
+                raise VerifiedWriteTooLarge
+            self._check_long_rows(proposal, long_rows)
+            return payload, {}
         entries = {}
         if size >= self.PROFILE_EVICTION_TRIGGER * self.MAX_ACTIVE_STORE_BYTES:
             target = int(self.HISTORY_COMPACTION_TARGET * self.MAX_ACTIVE_STORE_BYTES)
@@ -738,6 +753,23 @@ Good summary
                 raise _DependencyUnavailable(calls.failures[WRITER])
             raise ProfileCapacityError
         return payload, entries
+
+    def _check_long_rows(self, proposal, long_rows):
+        """Keep verified long rows within the whole-row correction budget."""
+        records, tracks, core_ids = proposal
+        lines = [
+            self._updated_line(self._record_line(row), row.get("corrected_on") or row["dates"][-1])
+            for key, row in records.items() if key in long_rows
+        ]
+        lines.extend(
+            self._updated_line(self._event_correction_line(track, row), row.get("corrected_on") or row["date"])
+            for track in tracks.values() for row in track.get("timeline") or () if row["id"] in long_rows
+        )
+        reserved = len(self.CORE_HEADING) + len(self.CORRECTIONS_HEADING) + 1
+        reserved += sum(len(self._record_line(records[key])) + 1 for key in core_ids)
+        if (any(len(line) + 1 > self.MAX_RAW_HISTORY_CONTEXT_CHARS for line in lines)
+                or reserved + self.MAX_RAW_HISTORY_CONTEXT_CHARS > self.MAX_CONTEXT_CHARS):
+            raise InvalidEdit("text_not_readable")
 
     async def _select_profile_rows(self, user_id, messages, records, tracks, calls) -> list[str]:
         """Rows the writer will see: protected and recent rows plus those the selection call names.
@@ -1305,8 +1337,7 @@ Good summary
             for record in self.records.values() if record.get("corrected_on")
         ]
         candidates.extend(
-            (event["id"], event["corrected_on"],
-             f"- {track['title']} · [date={event['date']}] {event['event']}", event["source_ids"])
+            (event["id"], event["corrected_on"], self._event_correction_line(track, event), event["source_ids"])
             for track in self.tracks.values() for event in track.get("timeline") or [] if event.get("corrected_on")
         )
         lines = []
@@ -1318,7 +1349,7 @@ Good summary
         ):
             if item_id not in selected and sources.isdisjoint(row_sources):
                 continue
-            line = f"[updated {updated}] {line}"
+            line = self._updated_line(line, updated)
             if len(line) + 1 <= remaining:
                 remaining -= len(line) + 1
                 ids.add(item_id)
@@ -1327,8 +1358,16 @@ Good summary
                 omitted_sources.update(row_sources)
                 omitted_sources.update(linked_sources.get(item_id, ()))
         if lines:
-            lines.insert(0, ("CORRECTIONS AND UPDATES:", None))
+            lines.insert(0, (self.CORRECTIONS_HEADING, None))
         return ids, lines, omitted_sources
+
+    @staticmethod
+    def _updated_line(line, updated):
+        return f"[updated {updated}] {line}"
+
+    @staticmethod
+    def _event_correction_line(track, event):
+        return f"- {track['title']} · [date={event['date']}] {event['event']}"
 
     @staticmethod
     def _format_context_lines(lines, provenance):
@@ -1652,9 +1691,31 @@ Good summary
             seen_records.add(identity)
             return line, db_source_ids(sources)
 
-        record_lines = [row for record_id in base_record_ids
-                        if (row := render_record(record_id)) is not None]
-        history_lines = []
+        core_lines = []
+        optional_lines = []
+        for record_id in base_record_ids:
+            row = render_record(record_id)
+            if row is not None:
+                (core_lines if record_id in self.core_ids else optional_lines).append(row)
+
+        context_lines = [*correction_lines, (self.CORE_HEADING, None), *core_lines]
+        remaining = self.MAX_CONTEXT_CHARS - sum(len(line) + 1 for line, _ in context_lines) + 1
+        if remaining < 0:
+            raise ValueError(f"synthesized context exceeds {self.MAX_CONTEXT_CHARS} characters")
+
+        def append_rows(rows, header=()):
+            nonlocal remaining
+            header_size = sum(len(line) + 1 for line, _ in header)
+            for row in rows:
+                size = len(row[0]) + 1 + header_size
+                if size <= remaining:
+                    context_lines.extend(header)
+                    context_lines.append(row)
+                    remaining -= size
+                    header = ()
+                    header_size = 0
+
+        append_rows(optional_lines)
         for chosen in histories:
             track = tracks[chosen["track_id"]]
             events = {event["id"]: event for event in track.get("timeline") or []}
@@ -1668,10 +1729,8 @@ Good summary
                              or omitted_sources.isdisjoint(events[key].get("source_ids") or ())]
             if not event_ids:
                 continue
-            history_lines.extend([
-                ("", None),
-                (f"STORY [state={track.get('state')}]: {track.get('title')}", None),
-            ])
+            header = [("", None), (f"STORY [state={track.get('state')}]: {track.get('title')}", None)]
+            event_lines = []
             seen_events = set()
             for event_id in event_ids:
                 event = events[event_id]
@@ -1683,16 +1742,12 @@ Good summary
                 if identity in seen_events:
                     continue
                 seen_events.add(identity)
-                history_lines.append((line, db_source_ids(sources)))
+                event_lines.append((line, db_source_ids(sources)))
+            append_rows(event_lines, header)
 
         if any(trimmed.values()):
             logger.info(
                 "Query-memory selection trimmed: records=%d histories=%d events=%d unknown=%d",
                 trimmed["records"], trimmed["histories"], trimmed["events"], trimmed["unknown"],
             )
-        heading = ("CORE PROFILE AND RELEVANT RECORDS:", None)
-        context_lines = [*correction_lines, heading, *record_lines, *history_lines]
-        context = self._format_context_lines(context_lines, provenance)
-        if len(context) > self.MAX_CONTEXT_CHARS:
-            raise ValueError(f"synthesized context exceeds {self.MAX_CONTEXT_CHARS} characters")
-        return context
+        return self._format_context_lines(context_lines, provenance)

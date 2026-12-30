@@ -119,8 +119,10 @@ Returns a [`MemorySynthesisResult`](#memorysynthesisresult). Model calls, in ord
 `memory_query_select` (always), `memory_archive_select` (only if the selector asked for
 archive topics), `memory_raw_compact` (only if fragments were passed). Model failures do
 not raise: they show up in `path` and `fallback_reason`. Errors of your `ProfileStore`
-propagate. The library sets **no overall deadline**: wrap the call, for example in
-`asyncio.timeout(...)`.
+propagate. Within the context budget, the reader keeps core rows and admitted corrections
+first, then includes selected records and story events that fit as whole rows. Only rows
+actually shown contribute source spans. The library sets **no overall deadline**: wrap
+the call, for example in `asyncio.timeout(...)`.
 
 #### `update_from_compression` — write the profile from the queue
 
@@ -133,6 +135,18 @@ Runs the same recovery path as `drain_query_memory` for one head and keeps the o
 `ContextCompressor.compress_context_background` calls it after a turn. In a
 healthy pass it can also run the existing best-effort maintenance compaction when the active
 profile exceeds 90%. The log must belong to the same assistant and the handle to this user.
+
+A structured `edit_record` reply can extend an existing event. Its target and sources must
+copy unambiguous handles from the same request, and the complete text must start with the
+original and add non-whitespace content. The ordinary limit is 500 characters total.
+The event keeps its ID, date and correction status and gains the new source links. Use
+`append_event` for a distinct event and `correct_event` for a correction. Only a
+correction can satisfy a paired removal.
+
+An oversized row requires a [verified writer reply](#modelgateway-protocol) with exact
+references throughout the edit list. The complete rows must meet the existing reader
+budgets and the plan must fit the current active profile without eviction and
+re-preparation. An invalid edit rejects the whole plan before publication.
 
 #### `drain_query_memory` and `query_memory_queue` — bounded recovery
 
@@ -431,6 +445,7 @@ class ModelReply:
     llm_call_id: int | None = None      # your ID of the call, for analytics; optional
     failure: ModelFailure | None = None
     truncated: bool = False
+    verified_profile_write: bool = False
 ```
 
 ### `ModelGateway` (protocol)
@@ -447,6 +462,12 @@ Rules for an implementation:
   Return an ordinary empty reply for refusals and unusable answers without a confirmed
   dependency failure. Propagate cancellation.
 - Return the text cut at `max_tokens` with `truncated=True`. The profile writer rejects it.
+- For an ordinary model reply, leave `verified_profile_write` false. A host may set it for
+  a complete profile write result whose exact request and response it has verified and
+  bound to the queued operation. When publishing, the host rechecks that binding in the
+  same transaction that saves the profile and acknowledges the queue. The flag only
+  lets Kinmem validate an oversized row against its profile and reader budgets. It does
+  not grant permission to write or replace the host's verification.
 - Respect `timeout` when it is set. `memory_profile_update` sets 120 s,
   `memory_profile_select` 60 s, the eviction calls 90 s; the others leave it to you.
 - Send `json_schema` only if your provider supports it. The library parses every JSON reply
@@ -750,7 +771,7 @@ Catch and log inside the callback if your sink can fail.
 | `invalid_edit:<check>` | yes | An edit failed validation; `<check>` is one of `kinmem.profile_updates.INVALID_EDIT_CHECKS`. |
 | `archive_lookup_failed` | yes | The archive lookup reply was unusable, or the topics could not be read. |
 | `archive_overlap` | yes | A restored archive topic repeats rows of the active profile. |
-| `profile_capacity` | yes | The update does not fit the active profile, even after eviction. |
+| `profile_capacity` | yes | The update does not fit the active profile after eligible capacity preparation. |
 | `eviction_plan_unavailable` | yes | Space was needed and the eviction plan failed. |
 | `profile_unavailable` | yes | The stored profile could not be loaded. |
 | `unexpected_error` | yes | Any other exception; its class name is logged. |

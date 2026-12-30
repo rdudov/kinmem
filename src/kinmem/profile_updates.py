@@ -30,7 +30,9 @@ INVALID_EDIT_CHECKS = frozenset({
     "unknown_history",
     "unknown_event",
     "duplicate_id",       # a generated record, history or event ID already exists
-    "text",               # empty or over-long text
+    "text",               # absent, over-long, or invalid text for an addendum
+    "text_not_readable",  # an oversized row cannot fit the reader's budget
+    "unconfirmed_reference",  # an oversized reply uses an inexact or ambiguous reference
     "reserved_boundary",  # text contains the memory block markers
     "removed_core",       # the edits would leave no core record
     "removal_without_correction",  # a removal has no unique correction from the same sources
@@ -157,7 +159,8 @@ def profile_for_update(records, tracks, core_ids, rows=None, events_shown=None):
     }
 
 
-def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
+def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars, *,
+                event_edits=None, verified=False, all_exact=False):
     """Validate all edits against the input snapshot before producing replacement collections."""
     if not isinstance(response, dict) or set(response) != {"edits"}:
         raise InvalidEdit("reply_shape")
@@ -167,15 +170,30 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
     original_records = records.keys()
     original_tracks = tracks.keys()
     records, tracks, core_ids = deepcopy((records, tracks, core_ids))
-    events = {event["id"]: (track, event) for track in tracks.values() for event in track.get("timeline") or []}
+    event_edits = event_edits or {}
+    events = {}
+    duplicate_events = set()
+    for track in tracks.values():
+        for event in track.get("timeline") or []:
+            key = event["id"]
+            if key in events:
+                duplicate_events.add(key)
+            events[key] = (track, event)
     corrections = []
     removals = []
     touched = set()
+    long_rows = set()
 
-    def text_field(edit, name, maximum):
+    def text_field(edit, name, maximum, *, row_id=None):
         value = edit.get(name)
-        if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+        if not isinstance(value, str) or not value.strip():
             raise InvalidEdit("text")
+        if len(value) > maximum:
+            if row_id is None or not verified:
+                raise InvalidEdit("text")
+            if not all_exact:
+                raise InvalidEdit("unconfirmed_reference")
+            long_rows.add(row_id)
         if MEMORY_START in value or MEMORY_END in value:
             raise InvalidEdit("reserved_boundary")
         return value.strip()
@@ -204,7 +222,23 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
         target = edit.get("target")
         if target is not None and (not isinstance(target, str) or target in touched):
             raise InvalidEdit("target")
-        if action in {"edit_record", "change_record", "correct_record", "remove_record"}:
+        if action == "edit_record" and index in event_edits:
+            exact_target, exact_sources = event_edits[index]
+            if not exact_target or target in duplicate_events or target in original_records or target in original_tracks:
+                raise InvalidEdit("target")
+            if not exact_sources:
+                raise InvalidEdit("source")
+            if target not in events:
+                raise InvalidEdit("unknown_event")
+            _, event = events[target]
+            text_field(edit, "text", MAX_RECORD_TEXT_CHARS, row_id=target)
+            previous, value = event["event"], edit["text"]
+            if not value.startswith(previous) or not value[len(previous):].strip():
+                raise InvalidEdit("text")
+            event["event"] = value
+            event["source_ids"] = list(dict.fromkeys(event["source_ids"] + sources))
+            touched.add(target)
+        elif action in {"edit_record", "change_record", "correct_record", "remove_record"}:
             if target not in original_records:
                 raise InvalidEdit("unknown_record")
             record = records[target]
@@ -215,7 +249,7 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
                 if target in core_ids:
                     core_ids.remove(target)
                 continue
-            value = text_field(edit, "text", max(MAX_RECORD_TEXT_CHARS, len(record["value"])))
+            value = text_field(edit, "text", max(MAX_RECORD_TEXT_CHARS, len(record["value"])), row_id=target)
             if action == "change_record":
                 historical_id = f"memory-r{identity}"
                 if historical_id in records:
@@ -240,7 +274,8 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
             records[record_id] = {
                 "id": record_id, "section": "user_memory", "status": "current",
                 "subject": text_field(edit, "subject", 80), "field": text_field(edit, "field", 80),
-                "value": text_field(edit, "text", MAX_RECORD_TEXT_CHARS), "dates": dates, "source_ids": sources,
+                "value": text_field(edit, "text", MAX_RECORD_TEXT_CHARS, row_id=record_id),
+                "dates": dates, "source_ids": sources,
             }
             if action == "add_correction":
                 records[record_id]["corrected_on"] = dates[-1]
@@ -254,7 +289,7 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
                 removals.append((set(sources), event))
                 track["timeline"].remove(event)
             else:
-                event["event"] = text_field(edit, "text", max(max_event_chars, len(event["event"])))
+                event["event"] = text_field(edit, "text", max(max_event_chars, len(event["event"])), row_id=target)
                 event["source_ids"] = list(dict.fromkeys(event["source_ids"] + sources))
                 event["corrected_on"] = dates[-1]
                 corrections.append((set(sources), event))
@@ -274,7 +309,7 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
                 raise InvalidEdit("duplicate_id")
             track["timeline"] = [*timeline, {
                 "id": event_id, "date": dates[-1], "source_ids": sources,
-                "event": text_field(edit, "text", max_event_chars),
+                "event": text_field(edit, "text", max_event_chars, row_id=event_id),
             }]
 
     if not core_ids:
@@ -297,4 +332,4 @@ def apply_edits(response, records, tracks, core_ids, evidence, max_event_chars):
                 del row["superseded_by"]
             else:
                 row["superseded_by"] = replacement_id
-    return records, tracks, core_ids
+    return (records, tracks, core_ids), long_rows

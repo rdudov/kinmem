@@ -100,6 +100,30 @@ async def test_reader_with_the_contract_gateway():
 
 
 @pytest.mark.asyncio
+async def test_reader_keeps_whole_rows_and_provenance_near_context_limit():
+    events = [
+        {"id": f"event-{number}", "date": "2026-03-01",
+         "event": f"Beginning of event {number}. " + "Detail. " * 120 + f" End {number}.",
+         "source_ids": [f"db:{number + 10}"]}
+        for number in range(8)
+    ]
+    backing = store(tracks=[{"id": "story", "title": "Long observations", "state": "active", "timeline": events}])
+    selection = {"record_ids": ["r2"],
+                 "histories": [{"track_id": "story", "event_ids": [row["id"] for row in events]}]}
+    synth = QueryMemorySynthesizer(backing, "u", Gateway({"memory_query_select": json.dumps(selection)}))
+    result = await synth.synthesize("What happened?", "u")
+
+    assert result.path == "synthesized" and not result.fallback_reason
+    assert "cat called Basil" in result.context
+    assert len(result.context) <= synth.MAX_CONTEXT_CHARS
+    included = [row for row in events if row["event"] in result.context]
+    assert 0 < len(included) < len(events)
+    assert result.context.count("Beginning of event") == len(included)
+    event_sources = {source for span in result.provenance for source in span["source_ids"] if source >= 10}
+    assert event_sources == {int(row["source_ids"][0][3:]) for row in included}
+
+
+@pytest.mark.asyncio
 async def test_reader_failures_follow_the_table():
     synth = QueryMemorySynthesizer(store(), "u", Gateway({}))
     assert (await synth.synthesize("?", "u")).path == "raw"       # empty selector reply
