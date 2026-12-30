@@ -62,6 +62,7 @@ class ModelReply:
     llm_call_id: Optional[int] = None
     failure: ModelFailure | None = None
     truncated: bool = False
+    verified_profile_write: bool = False  # The host will recheck the live receipt at publication.
 
 
 class ModelGateway(Protocol):

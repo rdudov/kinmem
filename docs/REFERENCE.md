@@ -134,6 +134,23 @@ Runs the same recovery path as `drain_query_memory` for one head and keeps the o
 healthy pass it can also run the existing best-effort maintenance compaction when the active
 profile exceeds 90%. The log must belong to the same assistant and the handle to this user.
 
+A writer response can use `edit_record` to extend an event with an exact,
+unambiguous handle shown in the request. The complete text must start with the
+original event text and add non-whitespace content. The ordinary limit is 500 characters total.
+The event keeps its ID, date and correction status and gains the new source links.
+This edit cannot serve as the correction paired with a removal. The entire edit
+list and the active profile size are validated before publication.
+
+The writer receives soft whole-text targets of 400 characters for records and
+200 for events. Ordinary validation has margins of 500 and 250 characters.
+Ordinary record and event corrections can replace an already longer row up to
+its original length. A host that attests to a verified profile reply can use
+the same row representation beyond these margins, with precisely shown
+references throughout the plan. The complete rows must fit the current
+reader budgets and the plan must fit the 180,000-byte active profile without
+another write call. The reader packs whole optional rows with their source
+spans into the existing context budget.
+
 #### `drain_query_memory` and `query_memory_queue` — bounded recovery
 
 ```python
@@ -431,6 +448,7 @@ class ModelReply:
     llm_call_id: int | None = None      # your ID of the call, for analytics; optional
     failure: ModelFailure | None = None
     truncated: bool = False
+    verified_profile_write: bool = False
 ```
 
 ### `ModelGateway` (protocol)
@@ -447,6 +465,10 @@ Rules for an implementation:
   Return an ordinary empty reply for refusals and unusable answers without a confirmed
   dependency failure. Propagate cancellation.
 - Return the text cut at `max_tokens` with `truncated=True`. The profile writer rejects it.
+- Set `verified_profile_write` only for a complete profile write result whose
+  original request, response and priced receipt are bound to the current
+  publication. The host must verify that binding in the same transaction
+  that saves the profile and acknowledges the queue.
 - Respect `timeout` when it is set. `memory_profile_update` sets 120 s,
   `memory_profile_select` 60 s, the eviction calls 90 s; the others leave it to you.
 - Send `json_schema` only if your provider supports it. The library parses every JSON reply

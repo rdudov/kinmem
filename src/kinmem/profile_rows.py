@@ -196,8 +196,8 @@ class ProfileHandles:
                     return word
             attempt += 1
 
-    def relabel(self, request: dict) -> tuple[dict, dict[str, str]]:
-        """Replace row and message IDs in a writer request; -> (request, handle -> original ID).
+    def relabel(self, request: dict) -> tuple[dict, dict[str, str], dict[str, int], set[str]]:
+        """Replace IDs and return the request, reverse mapping and shown handle details.
 
         A row keeps its stored handle unless that word now occurs in the request text; a new
         row or such a collision gets a fresh handle at least two letters from all others.
@@ -207,7 +207,8 @@ class ProfileHandles:
         store = request["memory_store"]
         messages = request["new_messages"] + request["previous_messages"]
         rows = [row[0] for row in store["records"]] + [track["id"] for track in store["tracks"]]
-        rows += [event[0] for track in store["tracks"] for event in track["rows"]]
+        event_ids = [event[0] for track in store["tracks"] for event in track["rows"]]
+        rows += event_ids
         blocked = set()
         for row_id, handle in self.table.items():
             if row_id not in rows or handle not in text:
@@ -233,20 +234,24 @@ class ProfileHandles:
         relabelled["memory_store"] = store
         for key in ("new_messages", "previous_messages"):
             relabelled[key] = [{**message, "id": shown[message["id"]]} for message in request[key]]
-        return relabelled, {handle: original for original, handle in shown.items()}
+        counts = Counter(shown[row] for row in rows)
+        counts.update(shown[message["id"]] for message in messages)
+        event_handles = {shown[row]: counts[shown[row]] for row in event_ids}
+        unique_handles = {handle for handle, count in counts.items() if count == 1}
+        return relabelled, {handle: original for original, handle in shown.items()}, event_handles, unique_handles
 
     @staticmethod
-    def translate(response, back: dict[str, str]) -> tuple[object, int]:
-        """Map handles in `target` and `sources` back to IDs; -> (response, repaired handles).
+    def translate(response, back: dict[str, str], event_handles: dict[str, int], unique_handles: set[str]):
+        """Restore IDs and report repairs and exact event references by edit index.
 
         A value one letter away from exactly one shown handle is read as that handle.
-        Anything else is left as written, so validation rejects it as before.
+        An edit_record aimed at an event must use the exact shown handle.
         """
         if not isinstance(response, dict) or not isinstance(response.get("edits"), list):
-            return response, 0
+            return response, 0, {}, set()
         repaired = 0
 
-        def original(value, *, repair=True):
+        def original(value, *, repair=True, exact_only=()):
             nonlocal repaired
             if not isinstance(value, str):
                 return value
@@ -255,23 +260,36 @@ class ProfileHandles:
             if not repair:
                 return value
             close = [handle for handle in _near(value) if handle != value and handle in back]
-            if len(value) == 5 and len(close) == 1:
+            if len(value) == 5 and len(close) == 1 and close[0] not in exact_only:
                 repaired += 1
                 return back[close[0]]
             return value
 
         edits = []
-        for edit in response["edits"]:
+        shown_event_edits = {}
+        exact_edits = set()
+        for index, edit in enumerate(response["edits"]):
             if isinstance(edit, dict):
                 edit = dict(edit)
+                sources = edit.get("sources")
+                if isinstance(sources, list):
+                    references = [*sources, edit["target"]] if "target" in edit else sources
+                    if all(isinstance(value, str) and value in unique_handles for value in references):
+                        exact_edits.add(index)
                 if "target" in edit:
-                    edit["target"] = original(edit["target"])
+                    target = edit["target"]
+                    if edit.get("action") == "edit_record":
+                        if isinstance(target, str) and target in event_handles:
+                            shown_event_edits[index] = event_handles[target]
+                        edit["target"] = original(target, exact_only=event_handles)
+                    else:
+                        edit["target"] = original(target)
                 if isinstance(edit.get("sources"), list):
                     # The extra-date repair requires an exact source, never a spelling repair.
                     exact = edit.get("action") == "append_event" and "date" in edit
                     edit["sources"] = [original(source, repair=not exact) for source in edit["sources"]]
             edits.append(edit)
-        return {**response, "edits": edits}, repaired
+        return {**response, "edits": edits}, repaired, shown_event_edits, exact_edits
 
     def retained(self, records: dict, tracks: dict) -> dict[str, str]:
         """Handles of rows that are still in the active profile."""
