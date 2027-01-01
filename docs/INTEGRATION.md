@@ -368,4 +368,19 @@ showing archive recall, compaction and a capacity pause that resolves without an
 - Kinmem trusts your authentication, search, source IDs, event handlers and gateway
   ([Security](../SECURITY.md)).
 
+## Profile writer instruction
+
+`QueryMemorySynthesizer` accepts `profile_writer_prompt` (also forwarded by
+`QueryMemoryStores`). The default `ProfileWriterPrompt.STANDARD` keeps the
+original instruction. `ProfileWriterPrompt.CONCISE` gives the writer a soft
+target of 400 characters for a full record and 200 for a full event or story
+summary, including replacements. An existing longer row may be replaced up to
+its previous length. This option leaves the validator and read budgets intact.
+
+The chosen full instruction is the `system_prompt` of the usual
+`memory_profile_update` ModelCall. The two exact texts are also available to
+hosts that check old receipts against the complete ModelCall. Introduce another
+variant for future wording changes when a host needs to reconstruct receipts
+issued under an earlier instruction.
+
 [Reference](REFERENCE.md) · [Storage](STORAGE.md) · [Mechanism](MECHANISM.md) · [Back to Kinmem](../README.md)

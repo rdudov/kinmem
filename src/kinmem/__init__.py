@@ -15,6 +15,7 @@ from .contracts import (MODEL_CLASSES, READER, SERVICE, STRONG, WRITER, BatchQue
                         ProfileWriteRefused, QueueState, RecoveryPause, RecoveryQueue,
                         ProfileStore, SearchableLog, TurnNotLogged, WindowSettings)
 from .l1 import ContextCompressor
+from .profile_updates import ProfileWriterPrompt
 from .recovery import BatchOutcome, DrainResult
 from .sqlite_log import SQLiteConversationLog
 from .sqlite_store import SQLiteProfileStore
@@ -24,7 +25,7 @@ from .synthesis import (EvictionPlanUnavailable, MemorySynthesisResult, ProfileC
 __all__ = [
     "BatchOutcome", "BatchQueue", "BootstrapPlan", "BootstrapSettings", "ContextAssembler", "ContextCompressor", "ContextSettings", "ContextSource", "ConversationLog",
     "DrainResult", "EvictionPlanUnavailable", "MODEL_CLASSES", "MemorySettings", "MemorySynthesisResult", "ModelCall",
-    "ModelFailure", "ModelGateway", "ModelReply", "ProfileBootstrap", "ProfileCapacityError", "ProfileConflict", "ProfileStore", "ProfileWriteRefused", "QueryMemoryStores", "QueueState", "RecoveryPause", "RecoveryQueue",
+    "ModelFailure", "ModelGateway", "ModelReply", "ProfileBootstrap", "ProfileCapacityError", "ProfileConflict", "ProfileStore", "ProfileWriteRefused", "ProfileWriterPrompt", "QueryMemoryStores", "QueueState", "RecoveryPause", "RecoveryQueue",
     "QueryMemorySynthesizer", "READER", "ReplyContext", "SERVICE", "SQLiteConversationLog", "SQLiteProfileStore",
     "STRONG", "SearchableLog", "TurnNotLogged", "WRITER", "WindowSettings",
 ]

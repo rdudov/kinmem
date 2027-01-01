@@ -23,7 +23,7 @@ from .provenance import compact_spans, db_source_ids, memory_diagnostics, source
 from .profile_eviction import TOPIC_BYTES, TOPICS_PER_LOOKUP, eviction_candidates, lookup_topics, plan_eviction, topic_id
 from .profile_rows import (EVENTS_SHOWN, SELECTION_PROMPT, ProfileHandles, base_rows, keyword_rows,
                            parse_selection, selection_input)
-from .profile_updates import UPDATE_PROMPT, InvalidEdit, apply_edits, profile_for_update, update_input
+from .profile_updates import InvalidEdit, ProfileWriterPrompt, apply_edits, profile_for_update, update_input
 
 
 from .recovery import (BatchOutcome, DrainResult, _DependencyUnavailable, _LimitReached, _WriteCalls, _next_pause)
@@ -325,11 +325,13 @@ Good summary
     def __init__(self, store: ProfileStore, user_id: str, gateway: ModelGateway, *,
                  settings: MemorySettings | None = None, today: Today | None = None,
                  events: EventSink | None = None, clock: Callable[[], float] | None = None,
-                 monotonic: Callable[[], float] = time.monotonic) -> None:
+                 monotonic: Callable[[], float] = time.monotonic,
+                 profile_writer_prompt: ProfileWriterPrompt = ProfileWriterPrompt.STANDARD) -> None:
         self._store = store
         self._owner = str(user_id)
         self.gateway = gateway
         self.settings = settings or MemorySettings()
+        self._profile_writer_prompt = profile_writer_prompt
         self._today = today or date.today
         self._events = events or no_events
         self._version: int | None = None
@@ -675,7 +677,7 @@ Good summary
         request, back, event_handles, unique_handles = handles.relabel(request)
         call = await calls.complete(ModelCall(
             prompt=json.dumps(request, ensure_ascii=False, separators=(",", ":")),
-            temperature=0.0, system_prompt=UPDATE_PROMPT, purpose="memory_profile_update",
+            temperature=0.0, system_prompt=self._profile_writer_prompt.value, purpose="memory_profile_update",
             user_id=user_id, model_class=WRITER, max_tokens=self.PROFILE_WRITER_MAX_TOKENS,
             timeout=self.PROFILE_WRITER_TIMEOUT,
         ))
